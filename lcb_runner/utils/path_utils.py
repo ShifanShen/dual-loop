@@ -12,10 +12,10 @@ def ensure_dir(path: str, is_file=True):
     return
 
 
-def get_cache_path(model_repr:str, args) -> str:
-    scenario: Scenario = args.scenario
-    n = args.n
-    temperature = args.temperature
+def get_cache_path(model_repr: str, args) -> str:
+    scenario = getattr(args, "scenario", "dual_loop_t0")
+    n = getattr(args, "n", 1)
+    temperature = getattr(args, "temperature", 0.0)
     path = f"cache/{model_repr}/{scenario}_{n}_{temperature}.json"
     ensure_dir(path)
     return path

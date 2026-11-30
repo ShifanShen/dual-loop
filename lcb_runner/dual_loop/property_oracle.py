@@ -1,11 +1,55 @@
 import ast
 import json
+import multiprocessing
 import re
 from collections import Counter
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from lcb_runner.dual_loop.spec import StructuredSpec
+
+if TYPE_CHECKING:
+    from lcb_runner.benchmarks.code_generation import CodeGenerationProblem
+
+
+OBSERVATION_SENTINEL = "__CONTRACT_PROBE_OBSERVATION_SENTINEL__"
+
+_FORBIDDEN_AST_MODULES = {
+    "os",
+    "sys",
+    "subprocess",
+    "socket",
+    "shutil",
+    "pathlib",
+    "urllib",
+    "http",
+    "multiprocessing",
+    "threading",
+    "ctypes",
+    "signal",
+    "resource",
+    " tempfile",
+    "tempfile",
+    " inspect",
+    "inspect",
+    "builtins",
+    "importlib",
+}
+
+_FORBIDDEN_AST_CALLS = {
+    "open",
+    "exec",
+    "eval",
+    "compile",
+    "__import__",
+    "input",
+    "breakpoint",
+    "globals",
+    "locals",
+    "getattr",
+    "setattr",
+    "delattr",
+}
 
 
 @dataclass
@@ -29,6 +73,37 @@ class PropertyFeedback:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+@dataclass
+class ExecutableAssertion:
+    name: str
+    code: str
+    description: str = ""
+    validated_on_public: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class ContractProbe:
+    name: str
+    kind: str  # "corner" or "scale_stress"
+    input_text: str
+    trigger: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        preview = self.input_text
+        if len(preview) > 300:
+            preview = preview[:300] + f"... [len={len(self.input_text)}]"
+        return {
+            "name": self.name,
+            "kind": self.kind,
+            "trigger": self.trigger,
+            "input_preview": preview,
+            "input_chars": len(self.input_text),
+        }
 
 
 def compile_property_clauses(spec: StructuredSpec) -> list[PropertyClause]:
@@ -81,6 +156,25 @@ def evaluate_property_clauses(
     return feedbacks
 
 
+def evaluate_reference_free_clauses(
+    clauses: list[PropertyClause],
+    *,
+    actual_output: str,
+    raw_input: str = "",
+) -> list[PropertyFeedback]:
+    """Evaluate Tier-1 clauses that do not require ground-truth expected_output."""
+    feedbacks: list[PropertyFeedback] = []
+    for clause in clauses:
+        feedback = _evaluate_clause_reference_free(
+            clause,
+            actual_output=actual_output,
+            raw_input=raw_input,
+        )
+        if feedback is not None:
+            feedbacks.append(feedback)
+    return feedbacks
+
+
 def render_property_feedback(feedbacks: list[PropertyFeedback]) -> str:
     if not feedbacks:
         return "None."
@@ -88,6 +182,502 @@ def render_property_feedback(feedbacks: list[PropertyFeedback]) -> str:
     for feedback in feedbacks:
         lines.append(f"- {feedback.property_type}: {feedback.message}")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Tier-2: Sandboxed Python Post-Condition Assertions + Public Validation Gate
+# ---------------------------------------------------------------------------
+
+
+def is_safe_python_snippet(code: str) -> tuple[bool, str]:
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as exc:
+        return False, f"syntax_error:{exc.msg}"
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                root_mod = alias.name.split(".")[0].strip()
+                if root_mod in _FORBIDDEN_AST_MODULES:
+                    return False, f"forbidden_import:{root_mod}"
+        elif isinstance(node, ast.ImportFrom):
+            root_mod = (node.module or "").split(".")[0].strip()
+            if root_mod in _FORBIDDEN_AST_MODULES:
+                return False, f"forbidden_import_from:{root_mod}"
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_AST_CALLS:
+                return False, f"forbidden_call:{node.func.id}"
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {
+                "system",
+                "popen",
+                "Popen",
+                "run",
+                "check_output",
+                "rmtree",
+                "unlink",
+                "remove",
+            }:
+                return False, f"forbidden_attr_call:{node.func.attr}"
+        elif isinstance(node, ast.Attribute) and node.attr.startswith("__"):
+            return False, f"forbidden_dunder_attr:{node.attr}"
+    return True, "ok"
+
+
+def _extract_code_blocks(raw_output: str) -> list[str]:
+    fenced = re.findall(r"```(?:python)?\s*([\s\S]*?)```", raw_output or "")
+    if fenced:
+        return [block.strip() for block in fenced if block.strip()]
+    stripped = (raw_output or "").strip()
+    return [stripped] if "def check_" in stripped else []
+
+
+def parse_executable_assertions(
+    raw_output: str,
+    *,
+    max_assertions: int = 4,
+) -> list[ExecutableAssertion]:
+    blocks = _extract_code_blocks(raw_output)
+    assertions: list[ExecutableAssertion] = []
+    seen_names: set[str] = set()
+
+    for block in blocks:
+        safe, _ = is_safe_python_snippet(block)
+        if not safe:
+            continue
+        try:
+            tree = ast.parse(block)
+        except SyntaxError:
+            continue
+
+        top_imports: list[str] = []
+        helpers: list[str] = []
+        check_defs: list[ast.FunctionDef] = []
+        for stmt in tree.body:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                segment = ast.get_source_segment(block, stmt)
+                if segment:
+                    top_imports.append(segment)
+            elif isinstance(stmt, ast.FunctionDef):
+                if stmt.name.startswith("check_"):
+                    check_defs.append(stmt)
+                else:
+                    segment = ast.get_source_segment(block, stmt)
+                    if segment:
+                        helpers.append(segment)
+
+        header = "\n".join([*top_imports, *helpers]).strip()
+        for fn_node in check_defs:
+            if fn_node.name in seen_names:
+                continue
+            fn_src = ast.get_source_segment(block, fn_node)
+            if not fn_src:
+                continue
+            full_code = f"{header}\n\n{fn_src}".strip() if header else fn_src.strip()
+            safe_fn, _ = is_safe_python_snippet(full_code)
+            if not safe_fn:
+                continue
+            doc = ast.get_docstring(fn_node) or fn_node.name.replace("check_", "").replace("_", " ")
+            seen_names.add(fn_node.name)
+            assertions.append(
+                ExecutableAssertion(
+                    name=fn_node.name,
+                    code=full_code,
+                    description=doc.strip(),
+                    validated_on_public=False,
+                )
+            )
+            if len(assertions) >= max_assertions:
+                return assertions
+    return assertions
+
+
+def _assertion_worker(
+    code: str,
+    fn_name: str,
+    raw_input: str,
+    actual_output: str,
+    result_queue: Any,
+) -> None:
+    try:
+        namespace: dict[str, Any] = {}
+        exec(code, namespace)  # noqa: S102 - AST-validated inside isolated child process
+        fn = namespace.get(fn_name)
+        if not callable(fn):
+            result_queue.put(("abstain", "missing_callable"))
+            return
+        verdict = fn(raw_input, actual_output)
+        if isinstance(verdict, tuple) and len(verdict) >= 2:
+            ok = bool(verdict[0])
+            msg = str(verdict[1] or "").strip()
+        elif isinstance(verdict, bool):
+            ok = verdict
+            msg = "" if ok else f"{fn_name} returned False"
+        else:
+            result_queue.put(("abstain", "invalid_return_type"))
+            return
+        if ok:
+            result_queue.put(("pass", ""))
+        else:
+            result_queue.put(("violated", msg or f"violated post-condition {fn_name}"))
+    except AssertionError as exc:
+        result_queue.put(("violated", str(exc) or f"assertion failed in {fn_name}"))
+    except Exception as exc:
+        result_queue.put(("abstain", f"exception:{type(exc).__name__}"))
+
+
+def run_executable_assertion(
+    assertion: ExecutableAssertion,
+    *,
+    raw_input: str,
+    actual_output: str,
+    timeout_sec: float = 1.5,
+) -> tuple[str, str]:
+    safe, reason = is_safe_python_snippet(assertion.code)
+    if not safe:
+        return "abstain", reason
+    ctx = multiprocessing.get_context("spawn") if hasattr(multiprocessing, "get_context") else multiprocessing
+    queue = ctx.Queue()
+    proc = ctx.Process(
+        target=_assertion_worker,
+        args=(assertion.code, assertion.name, raw_input, actual_output, queue),
+    )
+    proc.start()
+    proc.join(timeout=timeout_sec)
+    if proc.is_alive():
+        proc.kill()
+        proc.join(timeout=0.5)
+        return "abstain", "assertion_timeout"
+    if queue.empty():
+        return "abstain", f"worker_exit_{proc.exitcode}"
+    return queue.get_nowait()
+
+
+def validate_assertions_on_public_tests(
+    assertions: list[ExecutableAssertion],
+    public_examples: list[tuple[str, str]],
+    *,
+    timeout_sec: float = 1.5,
+) -> tuple[list[ExecutableAssertion], list[dict[str, Any]]]:
+    """Zero-false-positive gate: retain only assertions that pass every public example."""
+    retained: list[ExecutableAssertion] = []
+    validation_records: list[dict[str, Any]] = []
+
+    for assertion in assertions:
+        passed_all = True
+        reject_reason = ""
+        for example_idx, (inp, expected_out) in enumerate(public_examples, start=1):
+            status, detail = run_executable_assertion(
+                assertion,
+                raw_input=str(inp),
+                actual_output=str(expected_out),
+                timeout_sec=timeout_sec,
+            )
+            if status != "pass":
+                passed_all = False
+                reject_reason = f"example_{example_idx}_{status}:{detail}"
+                break
+        if passed_all:
+            validated = ExecutableAssertion(
+                name=assertion.name,
+                code=assertion.code,
+                description=assertion.description,
+                validated_on_public=True,
+            )
+            retained.append(validated)
+            validation_records.append(
+                {
+                    "name": assertion.name,
+                    "retained": True,
+                    "checked_public_examples": len(public_examples),
+                    "reason": "passed_all_public_examples",
+                }
+            )
+        else:
+            validation_records.append(
+                {
+                    "name": assertion.name,
+                    "retained": False,
+                    "checked_public_examples": len(public_examples),
+                    "reason": reject_reason,
+                }
+            )
+    return retained, validation_records
+
+
+def evaluate_executable_assertions(
+    assertions: list[ExecutableAssertion],
+    *,
+    raw_input: str,
+    actual_output: str,
+    timeout_sec: float = 1.5,
+) -> list[PropertyFeedback]:
+    feedbacks: list[PropertyFeedback] = []
+    for assertion in assertions:
+        status, detail = run_executable_assertion(
+            assertion,
+            raw_input=raw_input,
+            actual_output=actual_output,
+            timeout_sec=timeout_sec,
+        )
+        if status == "violated":
+            feedbacks.append(
+                PropertyFeedback(
+                    property_type=f"exec_assertion:{assertion.name}",
+                    source_field="checkable_properties",
+                    message=detail or f"violated contract post-condition `{assertion.name}`",
+                    evidence={
+                        "assertion_name": assertion.name,
+                        "description": assertion.description,
+                        "actual_output_preview": (actual_output or "").strip()[:200],
+                    },
+                )
+            )
+    return feedbacks
+
+
+# ---------------------------------------------------------------------------
+# Tier-2: Contract-Driven Corner & Scale Stress Probes
+# ---------------------------------------------------------------------------
+
+
+def _scale_generator_worker(code: str, max_chars: int, result_queue: Any) -> None:
+    try:
+        namespace: dict[str, Any] = {}
+        exec(code, namespace)  # noqa: S102 - AST-validated inside isolated child process
+        fn = namespace.get("build_scale_input")
+        if not callable(fn):
+            result_queue.put(("", "missing_build_scale_input"))
+            return
+        generated = fn()
+        if not isinstance(generated, str) or not generated.strip():
+            result_queue.put(("", "empty_scale_input"))
+            return
+        if len(generated) > max_chars:
+            result_queue.put(("", "oversized_scale_input"))
+            return
+        result_queue.put((generated.rstrip("\n"), "ok"))
+    except Exception as exc:
+        result_queue.put(("", f"exception:{type(exc).__name__}"))
+
+
+def materialize_scale_generator(
+    generator_code: str,
+    *,
+    timeout_sec: float = 1.5,
+    max_chars: int = 250_000,
+) -> tuple[str, str]:
+    cleaned = (generator_code or "").strip()
+    if not cleaned or "def build_scale_input" not in cleaned:
+        return "", "no_generator"
+    safe, reason = is_safe_python_snippet(cleaned)
+    if not safe:
+        return "", reason
+    ctx = multiprocessing.get_context("spawn") if hasattr(multiprocessing, "get_context") else multiprocessing
+    queue = ctx.Queue()
+    proc = ctx.Process(
+        target=_scale_generator_worker,
+        args=(cleaned, max_chars, queue),
+    )
+    proc.start()
+    proc.join(timeout=timeout_sec)
+    if proc.is_alive():
+        proc.kill()
+        proc.join(timeout=0.5)
+        return "", "generator_timeout"
+    if queue.empty():
+        return "", f"worker_exit_{proc.exitcode}"
+    return queue.get_nowait()
+
+
+def _extract_json_dict(raw_output: str) -> dict[str, Any]:
+    text = (raw_output or "").strip()
+    fenced = re.findall(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", text)
+    candidates = [*fenced]
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+        candidates.append(text[start : end + 1])
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            continue
+    return {}
+
+
+def parse_contract_probes(
+    raw_output: str,
+    *,
+    functional: bool,
+    max_corner_probes: int = 3,
+) -> list[ContractProbe]:
+    payload = _extract_json_dict(raw_output)
+    if not payload:
+        return []
+
+    probes: list[ContractProbe] = []
+    seen_inputs: set[str] = set()
+    raw_corners = payload.get("corner_probes") or []
+    if isinstance(raw_corners, list):
+        for idx, item in enumerate(raw_corners):
+            if not isinstance(item, dict):
+                continue
+            raw_inp = item.get("input")
+            if raw_inp is None:
+                continue
+            if functional:
+                if isinstance(raw_inp, str):
+                    try:
+                        parsed_args = json.loads(raw_inp)
+                    except json.JSONDecodeError:
+                        continue
+                else:
+                    parsed_args = raw_inp
+                if not isinstance(parsed_args, list):
+                    continue
+                normalized_inp = json.dumps(parsed_args, ensure_ascii=True)
+            else:
+                if not isinstance(raw_inp, str):
+                    continue
+                normalized_inp = raw_inp.strip("\n")
+            if not normalized_inp or len(normalized_inp) > 20_000 or normalized_inp in seen_inputs:
+                continue
+            seen_inputs.add(normalized_inp)
+            probes.append(
+                ContractProbe(
+                    name=str(item.get("name") or f"corner_{idx + 1}"),
+                    kind="corner",
+                    input_text=normalized_inp,
+                    trigger=str(item.get("trigger") or ""),
+                )
+            )
+            if len(probes) >= max_corner_probes:
+                break
+
+    scale_code = str(payload.get("scale_generator") or "").strip()
+    if scale_code:
+        scale_inp, status = materialize_scale_generator(scale_code)
+        if status == "ok" and scale_inp and scale_inp not in seen_inputs:
+            valid_functional = True
+            if functional:
+                try:
+                    valid_functional = isinstance(json.loads(scale_inp), list)
+                except json.JSONDecodeError:
+                    valid_functional = False
+            if valid_functional:
+                probes.append(
+                    ContractProbe(
+                        name="scale_stress_max_n",
+                        kind="scale_stress",
+                        input_text=scale_inp,
+                        trigger="asymptotic_complexity_stress",
+                    )
+                )
+    return probes
+
+
+def evaluate_candidate_on_probes(
+    problem: "CodeGenerationProblem",
+    code: str,
+    probes: list[ContractProbe],
+    *,
+    clauses: list[PropertyClause] | None = None,
+    executable_assertions: list[ExecutableAssertion] | None = None,
+    timeout: int = 3,
+) -> list[PropertyFeedback]:
+    """Run candidate on synthesized boundary/scale probes without ground-truth outputs."""
+    if not code or not probes:
+        return []
+
+    from lcb_runner.evaluation.compute_code_generation_metrics import check_correctness
+
+    func_name = (problem.metadata or {}).get("func_name", None)
+    sentinel_expected = json.dumps(OBSERVATION_SENTINEL) if func_name else OBSERVATION_SENTINEL
+    feedbacks: list[PropertyFeedback] = []
+
+    for probe in probes:
+        sample = {
+            "input_output": json.dumps(
+                {
+                    "inputs": [probe.input_text],
+                    "outputs": [sentinel_expected],
+                    "fn_name": func_name,
+                }
+            )
+        }
+        try:
+            _, metadata = check_correctness(sample, code, timeout=timeout, debug=False)
+        except Exception as exc:
+            metadata = {"error_code": -5, "error_message": repr(exc)}
+
+        if not isinstance(metadata, dict):
+            continue
+
+        error_code = metadata.get("error_code")
+        error_msg = str(metadata.get("error_message", "") or "")
+        if error_code == -3:
+            feedbacks.append(
+                PropertyFeedback(
+                    property_type="probe_time_limit_exceeded",
+                    source_field="complexity_bounds",
+                    message=(
+                        f"candidate timed out (>{timeout}s) on contract {probe.kind} probe `{probe.name}`"
+                    ),
+                    evidence={"probe": probe.to_dict(), "error_message": error_msg[:200]},
+                )
+            )
+            continue
+        if error_code in {-4, -5}:
+            feedbacks.append(
+                PropertyFeedback(
+                    property_type="probe_runtime_error",
+                    source_field="edge_cases",
+                    message=(
+                        f"candidate crashed on contract {probe.kind} probe `{probe.name}`: {error_msg[:140]}"
+                    ),
+                    evidence={"probe": probe.to_dict(), "error_message": error_msg[:200]},
+                )
+            )
+            continue
+
+        observed_output = str(metadata.get("output", "") or "")
+        if clauses:
+            for rf_fb in evaluate_reference_free_clauses(
+                clauses,
+                actual_output=observed_output,
+                raw_input=probe.input_text,
+            ):
+                feedbacks.append(
+                    PropertyFeedback(
+                        property_type=f"probe_{rf_fb.property_type}",
+                        source_field=rf_fb.source_field,
+                        message=f"on probe `{probe.name}`: {rf_fb.message}",
+                        evidence={**rf_fb.evidence, "probe": probe.to_dict()},
+                    )
+                )
+        if executable_assertions:
+            for exec_fb in evaluate_executable_assertions(
+                executable_assertions,
+                raw_input=probe.input_text,
+                actual_output=observed_output,
+            ):
+                feedbacks.append(
+                    PropertyFeedback(
+                        property_type=exec_fb.property_type,
+                        source_field=exec_fb.source_field,
+                        message=f"on probe `{probe.name}`: {exec_fb.message}",
+                        evidence={**exec_fb.evidence, "probe": probe.to_dict()},
+                    )
+                )
+    return feedbacks
+
+
+# ---------------------------------------------------------------------------
+# Tier-1 Deterministic Clause Extraction & Evaluation
+# ---------------------------------------------------------------------------
 
 
 def _clauses_from_text(text: str, source_field: str) -> list[PropertyClause]:
@@ -173,11 +763,29 @@ def _clauses_from_text(text: str, source_field: str) -> list[PropertyClause]:
             )
         )
 
+    if output_protocol_context and _contains_any(
+        lowered,
+        (
+            "distinct elements",
+            "distinct integers",
+            "pairwise distinct",
+            "all elements in the output are distinct",
+            "no duplicate elements in output",
+        ),
+    ):
+        clauses.append(
+            PropertyClause(
+                property_type="distinct_output",
+                description=text,
+                source_field=source_field,
+            )
+        )
+
     if _contains_any(
         lowered,
         (
-            "output \"yes\"",
-            "output \"no\"",
+            'output "yes"',
+            'output "no"',
             "output 'yes'",
             "output 'no'",
             "output yes",
@@ -196,8 +804,8 @@ def _clauses_from_text(text: str, source_field: str) -> list[PropertyClause]:
     if output_protocol_context and _contains_any(
         lowered,
         (
-            "output \"true\"",
-            "output \"false\"",
+            'output "true"',
+            'output "false"',
             "output 'true'",
             "output 'false'",
             "true or false",
@@ -269,6 +877,102 @@ def _clauses_from_text(text: str, source_field: str) -> list[PropertyClause]:
     return clauses
 
 
+def _evaluate_clause_reference_free(
+    clause: PropertyClause,
+    *,
+    actual_output: str,
+    raw_input: str = "",
+) -> PropertyFeedback | None:
+    property_type = clause.property_type
+    if property_type == "sorted_order":
+        actual_values = _coerce_numeric_sequence(_parse_sequence(actual_output))
+        if len(actual_values) < 2:
+            return None
+        order = clause.parameters.get("order", "ascending")
+        ok = (
+            all(actual_values[i] <= actual_values[i + 1] for i in range(len(actual_values) - 1))
+            if order == "ascending"
+            else all(actual_values[i] >= actual_values[i + 1] for i in range(len(actual_values) - 1))
+        )
+        if ok:
+            return None
+        return PropertyFeedback(
+            property_type=property_type,
+            source_field=clause.source_field,
+            message=f"output is not sorted in {order} order",
+            evidence={"actual_output": actual_output.strip()[:200]},
+        )
+
+    if property_type == "distinct_output":
+        seq = _parse_sequence(actual_output)
+        if len(seq) < 2:
+            return None
+        if len(seq) == len(set(seq)):
+            return None
+        return PropertyFeedback(
+            property_type=property_type,
+            source_field=clause.source_field,
+            message="output contains duplicate values where distinct elements are required",
+            evidence={"actual_output": actual_output.strip()[:200]},
+        )
+
+    if property_type == "yes_no_output":
+        tokens = _tokenize_scalars(actual_output)
+        if not tokens:
+            return PropertyFeedback(
+                property_type=property_type,
+                source_field=clause.source_field,
+                message="output is empty but should contain YES/NO token(s)",
+                evidence={"actual_output": actual_output.strip()},
+            )
+        invalid_tokens = [token for token in tokens if str(token).upper() not in {"YES", "NO"}]
+        if invalid_tokens:
+            return PropertyFeedback(
+                property_type=property_type,
+                source_field=clause.source_field,
+                message="output contains token(s) other than YES or NO",
+                evidence={"invalid_tokens": invalid_tokens[:20]},
+            )
+        return None
+
+    if property_type == "numeric_output":
+        actual_tokens = _tokenize_scalars(actual_output)
+        if not actual_tokens:
+            return PropertyFeedback(
+                property_type=property_type,
+                source_field=clause.source_field,
+                message="output is empty but expected numeric token(s)",
+                evidence={},
+            )
+        actual_numbers = _numeric_tokens(actual_tokens)
+        if len(actual_numbers) != len(actual_tokens):
+            return PropertyFeedback(
+                property_type=property_type,
+                source_field=clause.source_field,
+                message="output contains non-numeric token(s) where numeric output is expected",
+                evidence={"actual_tokens": actual_tokens[:20]},
+            )
+        return None
+
+    if property_type == "modulo_output":
+        actual_tokens = _tokenize_scalars(actual_output)
+        actual_numbers = _numeric_tokens(actual_tokens)
+        if not actual_numbers or len(actual_numbers) != len(actual_tokens):
+            return None
+        mod = int(clause.parameters.get("mod", 1000000007) or 1000000007)
+        out_of_range = [val for val in actual_numbers if val < -1 or val >= mod]
+        if out_of_range:
+            return PropertyFeedback(
+                property_type=property_type,
+                source_field=clause.source_field,
+                message=f"output contains value(s) outside modulo range for mod={mod}",
+                evidence={"out_of_range_values": out_of_range[:20], "mod": mod},
+            )
+        return None
+
+    return None
+
+
 def _evaluate_clause(
     clause: PropertyClause,
     *,
@@ -293,6 +997,20 @@ def _evaluate_clause(
             source_field=clause.source_field,
             message=f"output is not sorted in {order} order",
             evidence={"actual_output": actual_output.strip()},
+        )
+
+    if property_type == "distinct_output":
+        expected_seq = _parse_sequence(expected_output)
+        if len(expected_seq) >= 2 and len(expected_seq) != len(set(expected_seq)):
+            return None
+        actual_seq = _parse_sequence(actual_output)
+        if len(actual_seq) < 2 or len(actual_seq) == len(set(actual_seq)):
+            return None
+        return PropertyFeedback(
+            property_type=property_type,
+            source_field=clause.source_field,
+            message="output contains duplicate elements where distinct values are required",
+            evidence={"actual_output": actual_output.strip()[:200]},
         )
 
     if property_type == "same_length":

@@ -28,9 +28,28 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--max_problems", type=int, default=10)
     parser.add_argument("--output_root", type=str, default="output/dual_loop")
     parser.add_argument("--suite_output_root", type=str, default="output/dual_loop_rq_suite")
+    parser.add_argument(
+        "--suite_dir",
+        type=str,
+        default=None,
+        help="Optional fixed suite directory for deterministic checkpoint & auto-resume across restarts.",
+    )
+    parser.add_argument(
+        "--suite_preset",
+        type=str,
+        default=None,
+        choices=[None, "compact_cross_benchmark", "cross_model", "reasoning_model"],
+        help="Optional compact run preset for secondary benchmarks or additional model families.",
+    )
     parser.add_argument("--trust_remote_code", action="store_true")
     parser.add_argument("--dtype", type=str, default="bfloat16")
     parser.add_argument("--tensor_parallel_size", type=int, default=1)
+    parser.add_argument("--gpu_memory_utilization", type=float, default=0.92)
+    parser.add_argument("--quantization", type=str, default="auto")
+    parser.add_argument("--kv_cache_dtype", type=str, default="auto")
+    parser.add_argument("--wavefront_batch_size", type=int, default=24)
+    parser.add_argument("--batch_coalesce_ms", type=int, default=18)
+    parser.add_argument("--no_resume", action="store_true")
     parser.add_argument(
         "--max_model_len",
         type=int,
@@ -110,17 +129,30 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--include_budget_ablations", action="store_true")
     parser.add_argument("--include_adaptive_ablations", action="store_true")
     parser.add_argument(
+        "--include_neurips27_v2_ablations",
+        action="store_true",
+        help="Include Best-of-N, w/o Example Grounding, w/o Gate, w/o Property Feedback, Reopenable Contract, and Full v2 Executable Oracle.",
+    )
+    parser.add_argument("--enable_executable_contract_oracle", action="store_true")
+    parser.add_argument("--best_of_n_candidates", type=int, default=11)
+    parser.add_argument(
         "--attribution_mode",
         type=str,
-        default="legacy",
-        choices=["legacy", "conservative"],
-        help="Failure attribution policy. Conservative mode abstains with unknown more often.",
+        default="conservative",
+        choices=["legacy", "conservative", "counterexample_v2"],
+        help="Failure attribution policy.",
+    )
+    parser.add_argument(
+        "--attribution_sas_threshold",
+        type=int,
+        default=78,
+        help="Decoupled SAS cutoff for failure attribution.",
     )
     parser.add_argument(
         "--attribution_spec_margin",
         type=int,
-        default=5,
-        help="Confidence margin used by conservative attribution around spec_score_threshold.",
+        default=3,
+        help="Confidence margin used by conservative attribution around attribution_sas_threshold.",
     )
     args = parser.parse_args()
     args.stop = args.stop.split(",")
@@ -150,7 +182,11 @@ def main() -> None:
     args = parse_args()
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     model_repr = (args.model_repr or args.model or "model").replace("/", "_").replace(" ", "_")
-    suite_dir = Path(args.suite_output_root) / f"rq_suite_{model_repr}_{timestamp}"
+    suite_dir = (
+        Path(args.suite_dir)
+        if args.suite_dir
+        else Path(args.suite_output_root) / f"rq_suite_{model_repr}_{timestamp}"
+    )
     suite_dir.mkdir(parents=True, exist_ok=True)
     args.cwd_output_dir = str(suite_dir / "mirrored_outputs")
 
@@ -160,6 +196,8 @@ def main() -> None:
         include_repair_ablations=args.include_repair_ablations,
         include_budget_ablations=args.include_budget_ablations,
         include_adaptive_ablations=args.include_adaptive_ablations,
+        include_neurips27_v2_ablations=args.include_neurips27_v2_ablations,
+        suite_preset=args.suite_preset,
     )
     rows = build_rq_csv_rows(run_results)
 

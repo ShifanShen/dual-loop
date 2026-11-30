@@ -10,6 +10,7 @@ _SPEC_FIELD_NAMES = (
     "inputs",
     "outputs",
     "constraints",
+    "complexity_bounds",
     "rules",
     "edge_cases",
     "checkable_properties",
@@ -27,6 +28,8 @@ _SPEC_SCORE_FIELD_ALIASES = {
     "faithfulness": ["faithfulness", "忠实度", "忠实性", "faithful"],
     "precision": ["precision", "精确度", "精确性", "明确性"],
     "overall": ["overall", "总分", "综合得分", "overall_score"],
+    "example_consistent": ["example_consistent", "example consistent", "examples_consistent"],
+    "example_mismatches": ["example_mismatches", "example mismatches", "walkthrough_mismatches"],
     "missing_constraints": [
         "missing_constraints",
         "missing constraints",
@@ -103,6 +106,8 @@ def _ensure_patch_payload(value: Any) -> dict[str, Any]:
 
 
 def _extract_json_block(text: str) -> dict[str, Any] | None:
+    if "</think>" in text:
+        text = text.split("</think>")[-1]
     text = _normalize_text(text)
     fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL)
     candidates = fenced or re.findall(r"(\{.*\})", text, flags=re.DOTALL)
@@ -190,14 +195,14 @@ def _extract_string_field(text: str, field: str) -> str:
     return ""
 
 
-def _extract_bool_field(text: str, field: str) -> bool:
+def _extract_bool_field(text: str, field: str, default: bool = False) -> bool:
     text = _normalize_text(text)
     for alias in _field_aliases(field):
         pattern = rf'["\']?{re.escape(alias)}["\']?\s*[:=]\s*(true|false|yes|no)'
         match = re.search(pattern, text, flags=re.IGNORECASE)
         if match:
             return match.group(1).strip().lower() in {"true", "yes"}
-    return False
+    return default
 
 
 def _coerce_score_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -226,17 +231,17 @@ def _to_int_score(value: Any) -> int:
     return 0
 
 
-def _to_bool(value: Any) -> bool:
+def _to_bool(value: Any, default: bool = False) -> bool:
     if isinstance(value, bool):
         return value
     if value is None:
-        return False
+        return default
     text = _normalize_text(str(value)).strip().lower()
     if text in {"true", "yes", "1"}:
         return True
     if text in {"false", "no", "0", ""}:
         return False
-    return False
+    return default
 
 
 @dataclass
@@ -245,6 +250,7 @@ class StructuredSpec:
     inputs: list[str] = field(default_factory=list)
     outputs: list[str] = field(default_factory=list)
     constraints: list[str] = field(default_factory=list)
+    complexity_bounds: list[str] = field(default_factory=list)
     rules: list[str] = field(default_factory=list)
     edge_cases: list[str] = field(default_factory=list)
     checkable_properties: list[str] = field(default_factory=list)
@@ -266,6 +272,7 @@ class StructuredSpec:
             inputs=_ensure_list(payload.get("inputs")),
             outputs=_ensure_list(payload.get("outputs")),
             constraints=_ensure_list(payload.get("constraints")),
+            complexity_bounds=_ensure_list(payload.get("complexity_bounds")),
             rules=_ensure_list(payload.get("rules")),
             edge_cases=_ensure_list(payload.get("edge_cases")),
             checkable_properties=_ensure_list(payload.get("checkable_properties")),
@@ -291,6 +298,7 @@ class StructuredSpec:
             ("Inputs", self.inputs),
             ("Outputs", self.outputs),
             ("Constraints", self.constraints),
+            ("Complexity Bounds", self.complexity_bounds),
             ("Rules", self.rules),
             ("Edge Cases", self.edge_cases),
             ("Checkable Properties", self.checkable_properties),
@@ -317,6 +325,7 @@ class SpecPatch:
     inputs: list[str] | None = None
     outputs: list[str] | None = None
     constraints: list[str] | None = None
+    complexity_bounds: list[str] | None = None
     rules: list[str] | None = None
     edge_cases: list[str] | None = None
     checkable_properties: list[str] | None = None
@@ -351,6 +360,7 @@ class SpecPatch:
             inputs=list_or_none("inputs"),
             outputs=list_or_none("outputs"),
             constraints=list_or_none("constraints"),
+            complexity_bounds=list_or_none("complexity_bounds"),
             rules=list_or_none("rules"),
             edge_cases=list_or_none("edge_cases"),
             checkable_properties=list_or_none("checkable_properties"),
@@ -396,6 +406,8 @@ class SpecScore:
     faithfulness: int = 0
     precision: int = 0
     overall: int = 0
+    example_consistent: bool = True
+    example_mismatches: list[str] = field(default_factory=list)
     missing_constraints: list[str] = field(default_factory=list)
     unsupported_constraints: list[str] = field(default_factory=list)
     ambiguities: list[str] = field(default_factory=list)
@@ -425,6 +437,8 @@ class SpecScore:
                 "faithfulness": _extract_int_field(text, "faithfulness"),
                 "precision": _extract_int_field(text, "precision"),
                 "overall": _extract_int_field(text, "overall"),
+                "example_consistent": _extract_bool_field(text, "example_consistent", default=True),
+                "example_mismatches": _extract_list_field(text, "example_mismatches"),
                 "missing_constraints": _extract_list_field(
                     text, "missing_constraints"
                 ),
@@ -443,12 +457,19 @@ class SpecScore:
                 "proposed_patch": {},
                 "action": _extract_string_field(text, "action"),
             }
+        example_mismatches = _ensure_list(payload.get("example_mismatches"))
+        raw_example_consistent = payload.get("example_consistent", True)
+        example_consistent = _to_bool(raw_example_consistent, default=True) and not bool(
+            example_mismatches
+        )
         parse_ok = any(
             [
                 _to_int_score(payload.get("coverage", 0)),
                 _to_int_score(payload.get("faithfulness", 0)),
                 _to_int_score(payload.get("precision", 0)),
                 _to_int_score(payload.get("overall", 0)),
+                bool(example_mismatches),
+                not example_consistent,
                 bool(_ensure_list(payload.get("missing_constraints"))),
                 bool(_ensure_list(payload.get("unsupported_constraints"))),
                 bool(_ensure_list(payload.get("ambiguities"))),
@@ -468,6 +489,8 @@ class SpecScore:
             faithfulness=_to_int_score(payload.get("faithfulness", 0)),
             precision=_to_int_score(payload.get("precision", 0)),
             overall=_to_int_score(payload.get("overall", 0)),
+            example_consistent=example_consistent,
+            example_mismatches=example_mismatches,
             missing_constraints=_ensure_list(payload.get("missing_constraints")),
             unsupported_constraints=_ensure_list(
                 payload.get("unsupported_constraints")

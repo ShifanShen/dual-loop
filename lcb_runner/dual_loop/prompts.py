@@ -11,6 +11,7 @@ SPEC_JSON_SCHEMA = """{
   "inputs": ["typed input requirement", "input format rule"],
   "outputs": ["typed output requirement", "output format rule"],
   "constraints": ["explicit numeric or logical constraint"],
+  "complexity_bounds": ["input scale and required asymptotic complexity bound if derivable from constraints"],
   "rules": ["core semantic rule", "special return rule"],
   "edge_cases": ["edge case 1", "edge case 2"],
   "checkable_properties": ["property that can be checked automatically"],
@@ -25,6 +26,7 @@ SPEC_JSON_SCHEMA = """{
 
 SPEC_PATCH_JSON_SCHEMA = """{
   "constraints": ["updated constraint if needed"],
+  "complexity_bounds": ["updated scale/complexity obligation if needed"],
   "rules": ["updated rule if needed"],
   "edge_cases": ["updated edge case if needed"],
   "checkable_properties": ["updated checkable property if needed"],
@@ -39,6 +41,7 @@ SPEC_PATCH_ALLOWED_FIELDS = (
     "inputs",
     "outputs",
     "constraints",
+    "complexity_bounds",
     "rules",
     "edge_cases",
     "checkable_properties",
@@ -51,8 +54,24 @@ SPEC_PATCH_ALLOWED_FIELDS = (
 )
 
 
+def _format_visible_examples(problem: "CodeGenerationProblem", max_examples: int = 3) -> str:
+    public_cases = list(getattr(problem, "public_test_cases", None) or [])[: max(0, max_examples)]
+    if not public_cases:
+        return ""
+    blocks: list[str] = []
+    for idx, case in enumerate(public_cases, start=1):
+        inp = str(getattr(case, "input", "") or "").strip()
+        out = str(getattr(case, "output", "") or "").strip()
+        if len(inp) > 600:
+            inp = inp[:600] + " ...[truncated]"
+        if len(out) > 400:
+            out = out[:400] + " ...[truncated]"
+        blocks.append(f"Example {idx}:\nInput:\n{inp}\nExpected Output:\n{out}")
+    return "\n\n".join(blocks)
+
+
 def build_spec_draft_prompt(problem: "CodeGenerationProblem") -> str:
-    return f"""You are building a structured specification for a competitive programming problem.
+    return f"""You are building a structured specification for a programming problem.
 Return JSON only. Do not include markdown, prose, or code fences.
 
 Use this schema exactly:
@@ -61,12 +80,12 @@ Use this schema exactly:
 Guidelines:
 - Keep only requirements supported by the problem statement.
 - Put executable requirements under constraints, rules, edge_cases, and checkable_properties.
+- When explicit input size limits are given (e.g., N <= 2*10^5), record the implied asymptotic upper bound in complexity_bounds (e.g., "N <= 2e5 requires O(N log N) or O(N); O(N^2) will TLE"). Leave complexity_bounds as [] if no size bounds are stated.
 - Use must_not_assume for tempting but unsupported assumptions that a solver might incorrectly introduce.
 - Do not put guaranteed input facts in must_not_assume. For example, if the prompt says values are distinct, record that under constraints, not must_not_assume.
 - Use corner_triggers for concise trigger conditions that are likely to expose semantic mistakes.
 - If multiple valid outputs are allowed and no unique canonical answer is required, set reference_strategy to "validator_only".
 - If correctness depends on a unique optimal output that is hard to validate without solving the task, set reference_strategy to "reference_solver".
-- Do not invent complexity constraints unless the prompt explicitly states them.
 - Prefer concrete, checkable items over broad paraphrases.
 - Leave fields as [] when the problem statement does not justify them.
 
@@ -120,8 +139,26 @@ Problem:
 
 
 def build_spec_score_prompt(
-    problem: "CodeGenerationProblem", spec: StructuredSpec
+    problem: "CodeGenerationProblem",
+    spec: StructuredSpec,
+    *,
+    include_public_examples: bool = True,
 ) -> str:
+    examples_block = ""
+    walkthrough_rule = ""
+    if include_public_examples:
+        rendered_examples = _format_visible_examples(problem, max_examples=3)
+        if rendered_examples:
+            examples_block = f"""
+Visible I/O Examples (Ground-Truth Anchor — private tests remain held out):
+{rendered_examples}
+"""
+            walkthrough_rule = (
+                "- Example Walkthrough Check (perform FIRST): trace the spec's inputs, rules, outputs, "
+                "edge_cases, and tie_break on each visible example. Set example_consistent to false and "
+                "explain any contradiction or under-specification in example_mismatches if following the "
+                "spec literally could produce an output inconsistent with Expected Output.\n"
+            )
     return f"""You are judging whether a structured spec is aligned with a programming problem.
 Return JSON only with the following schema:
 {{
@@ -129,6 +166,8 @@ Return JSON only with the following schema:
   "faithfulness": 0,
   "precision": 0,
   "overall": 0,
+  "example_consistent": true,
+  "example_mismatches": [],
   "missing_constraints": ["..."],
   "unsupported_constraints": ["..."],
   "ambiguities": ["..."],
@@ -151,12 +190,12 @@ Output rules:
 - If a list is empty, return [].
 
 Scoring rules:
-- coverage: whether the spec covers the problem requirements
+{walkthrough_rule}- coverage: whether the spec covers the problem requirements and scale/complexity bounds
 - faithfulness: whether the spec avoids unsupported assumptions
 - precision: whether the spec is clear enough to drive code generation
 - overall: rounded weighted score using 0.4 coverage, 0.4 faithfulness, 0.2 precision
-- issue_types: choose only from concrete semantic issues such as missing_constraint, unsupported_assumption, missing_edge_case, weak_output_protocol, weak_checkable_property, ambiguous_decision_rule
-- supporting_evidence: cite short evidence grounded in the problem statement; do not invent rationale that is not visible in the prompt
+- issue_types: choose only from concrete semantic issues such as missing_constraint, unsupported_assumption, missing_edge_case, weak_output_protocol, weak_checkable_property, ambiguous_decision_rule, example_walkthrough_mismatch
+- supporting_evidence: cite short evidence grounded in the problem statement or visible examples; do not invent rationale that is not visible in the prompt
 - judge_confidence: confidence that the identified issues are truly grounded in the problem statement
 - requires_refine: true only if a revision is likely to improve downstream code generation
 - blocking_issues: concrete issues that materially block code generation
@@ -167,10 +206,10 @@ Scoring rules:
 - proposed_patch should add or remove semantic content, not merely paraphrase an existing line
 
 Decision rules:
-- Judge the problem requirements, not the JSON schema. Never flag field names such as edge_cases, corner_triggers, must_not_assume, checkable_properties, tie_break, reference_strategy, algorithmic_notes, or non_checkable_notes as ambiguous problem terms.
+- Judge the problem requirements, not the JSON schema. Never flag field names such as edge_cases, corner_triggers, must_not_assume, checkable_properties, complexity_bounds, tie_break, reference_strategy, algorithmic_notes, or non_checkable_notes as ambiguous problem terms.
 - Do not call a spec ambiguous merely because a schema field name is abstract. Ambiguity must refer to a term, rule, or condition from the original problem statement.
-- If an issue is not grounded in the problem statement, do not include it in missing_constraints, unsupported_constraints, ambiguities, blocking_issues, or issue_types.
-- Set requires_refine to true only for hard semantic problems: a missing executable requirement, an unsupported assumption, a missing edge/corner condition, or an output protocol likely to produce wrong code.
+- If an issue is not grounded in the problem statement or visible examples, do not include it in missing_constraints, unsupported_constraints, ambiguities, blocking_issues, or issue_types.
+- Set requires_refine to true only for hard semantic problems: an example_walkthrough_mismatch, a missing executable requirement, an unsupported assumption, a missing edge/corner condition, or an output protocol likely to produce wrong code.
 - If the spec only has minor wording ambiguity and no missing or unsupported constraints, set requires_refine to false.
 - If no revision is needed, return target_fields as [], edit_plan as [], and proposed_patch as {{}}.
 - If requires_refine is true, focus on the highest-priority blocking issues first.
@@ -185,7 +224,7 @@ Decision rules:
 
 Problem:
 {problem.question_content}
-
+{examples_block}
 Spec:
 {spec.to_json()}
 """
@@ -696,4 +735,118 @@ Rules:
 - Do not put guaranteed input facts in must_not_assume.
 - Use a small local patch, not a rewrite.
 - If the patch would only paraphrase the current spec, return {{}}.
+"""
+
+
+def build_executable_assertion_prompt(
+    problem: "CodeGenerationProblem",
+    spec: StructuredSpec,
+    *,
+    max_assertions: int = 4,
+) -> str:
+    func_name = str((problem.metadata or {}).get("func_name", "") or "")
+    io_mode_note = (
+        f'This is a functional task (`{func_name}`): `raw_input` is a JSON array of positional arguments and `actual_output` is the JSON-serialized return value.'
+        if func_name
+        else "This is a standard-I/O task: `raw_input` is the exact stdin string and `actual_output` is the exact stdout string."
+    )
+    examples_block = _format_visible_examples(problem, max_examples=3)
+    return f"""Compile checkable post-conditions from the frozen semantic contract into reference-free Python assertion functions.
+Return exactly one fenced Python code block containing 1 to {max_assertions} functions named `check_<property_name>(raw_input: str, actual_output: str) -> tuple[bool, str]`.
+
+Task mode:
+- {io_mode_note}
+
+Rules for every `check_*` function:
+- Must accept `(raw_input: str, actual_output: str)` and return `(True, "")` when satisfied or when the check is not applicable, and `(False, "concise violation reason")` ONLY when `actual_output` provably violates an explicit obligation of the problem and contract.
+- Reference-free only: NEVER solve the full optimization/counting problem from scratch and NEVER hardcode sample answers. Check structural, protocol, range, length, parity, Feasibility/Sentinel, ordering, multiset, or solution-validity invariants.
+- Use only Python standard library modules (`json`, `math`, `re`, `collections`, `itertools`). Never use `open`, `os`, `sys`, `subprocess`, `eval`, or `exec`.
+- Be conservative: every function will be tested against the visible ground-truth examples below, and any function that rejects a valid example will be discarded.
+
+Problem:
+{problem.question_content}
+
+Frozen semantic contract:
+{spec.to_text()}
+
+Visible ground-truth examples:
+{examples_block or "None provided."}
+"""
+
+
+def build_contract_probe_prompt(
+    problem: "CodeGenerationProblem",
+    spec: StructuredSpec,
+    *,
+    max_corner_probes: int = 3,
+) -> str:
+    func_name = str((problem.metadata or {}).get("func_name", "") or "")
+    if func_name:
+        format_note = (
+            'Each corner probe `"input"` must be a JSON-encoded list of positional arguments '
+            f'for `{func_name}` (for example `"[1, 2]"`). For `"scale_generator"`, write a short Python '
+            "`build_scale_input() -> str` function returning a JSON-encoded argument list at large valid size, or `\"\"` if not applicable."
+        )
+    else:
+        format_note = (
+            'Each corner probe `"input"` must be a valid complete stdin string (including newlines). '
+            'For `"scale_generator"`, write a short Python `build_scale_input() -> str` function returning a valid large-scale stdin string near the stated upper constraint bound, or `""` if not applicable.'
+        )
+    return f"""Synthesize contract-driven boundary inputs and one scale-stress generator from the frozen semantic contract.
+Return JSON only with this schema:
+{{
+  "corner_probes": [
+    {{"name": "min_boundary", "trigger": "which edge_case or corner_trigger it tests", "input": "..."}}
+  ],
+  "scale_generator": "def build_scale_input() -> str:\\n    ..."
+}}
+
+Requirements:
+- Generate at most {max_corner_probes} `corner_probes` targeting `edge_cases` and `corner_triggers` in the contract.
+- Every generated input MUST strictly satisfy all input constraints of the original problem statement (no invalid inputs).
+- Do not include expected outputs.
+- {format_note}
+
+Problem:
+{problem.question_content}
+
+Frozen semantic contract:
+{spec.to_text()}
+"""
+
+
+def build_counterexample_attribution_prompt(
+    problem: "CodeGenerationProblem",
+    spec: StructuredSpec,
+    code: str,
+    feedback: VerifierFeedback,
+) -> str:
+    return f"""Diagnose the primary root cause of an unresolved program failure by comparing the problem statement, frozen semantic contract, final Python code, and concrete failing test.
+Return JSON only with this schema:
+{{
+  "primary_source": "spec_induced or implementation_induced",
+  "sub_category": "spec_fault or contract_violating_impl_bug or algorithmic_or_complexity_bottleneck",
+  "spec_adequate_for_failing_case": true,
+  "confidence": 0.85,
+  "rationale": "one-sentence grounded explanation"
+}}
+
+Classification rules:
+- Choose `"spec_induced"` (`"spec_fault"`) ONLY when the frozen semantic contract itself misstates a rule, adds an unsupported assumption, or omits a required condition that directly explains why the code failed on this test.
+- Choose `"implementation_induced"` with `"contract_violating_impl_bug"` when the frozen contract states the right requirements, yet the Python code has a coding/indexing/parsing/boundary bug or crashes.
+- Choose `"implementation_induced"` with `"algorithmic_or_complexity_bottleneck"` when the frozen contract states the objective accurately, yet the code uses an incorrect algorithm/greedy heuristic or exceeds the time limit.
+
+Problem:
+{problem.question_content}
+
+Frozen semantic contract:
+{spec.to_text()}
+
+Final code:
+```python
+{code[:6000]}
+```
+
+Failing verifier evidence:
+{feedback.to_json()}
 """

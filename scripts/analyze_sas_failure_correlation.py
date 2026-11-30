@@ -13,7 +13,14 @@ if str(ROOT) not in sys.path:
 from lcb_runner.dual_loop.diagnostics import load_run_artifacts
 
 
-SPEC_RUNS = ("decomposition_only", "loop_b_only", "loop_a_only", "full_dual_loop")
+SPEC_RUNS = (
+    "decomposition_only",
+    "loop_b_only",
+    "loop_a_only",
+    "full_dual_loop",
+    "reopenable_contract_budget_matched",
+    "full_v2_executable_oracle",
+)
 
 
 def parse_args() -> argparse.Namespace:

@@ -260,6 +260,89 @@ def get_stripped_lines(val: str):
     return [val_line.strip() for val_line in val.split("\n")]
 
 
+def grade_unittest_based(
+    code: str,
+    all_harnesses: list[str],
+    timeout: int,
+):
+    import unittest
+
+    all_results = []
+    total_execution = 0.0
+    for harness in all_harnesses:
+        signal.alarm(timeout)
+        faulthandler.enable()
+        try:
+            start = time.time()
+            ns: dict = {}
+            exec(import_string + "\n\n" + code + "\n\n" + harness, ns)
+            suite = unittest.TestSuite()
+            loader = unittest.TestLoader()
+            for obj in list(ns.values()):
+                if isinstance(obj, type) and issubclass(obj, unittest.TestCase) and obj is not unittest.TestCase:
+                    suite.addTests(loader.loadTestsFromTestCase(obj))
+            stream = StringIO()
+            runner = unittest.TextTestRunner(stream=stream, verbosity=0)
+            test_result = runner.run(suite)
+            total_execution += time.time() - start
+            signal.alarm(0)
+
+            if test_result.wasSuccessful() and test_result.testsRun > 0:
+                all_results.append(True)
+                continue
+
+            if test_result.failures:
+                case_obj, tb_text = test_result.failures[0]
+                last_line = (tb_text.strip().splitlines() or ["AssertionError"])[-1]
+                all_results.append(False)
+                return all_results, {
+                    "output": truncatefn(last_line),
+                    "inputs": str(case_obj),
+                    "expected": "all unittest assertions pass",
+                    "error_code": -2,
+                    "error_message": f"Wrong Answer ({case_obj}): {truncatefn(last_line)}",
+                }
+
+            err_case, err_tb = (
+                test_result.errors[0]
+                if test_result.errors
+                else ("unittest_suite", "No tests ran or suite errored")
+            )
+            last_err = (str(err_tb).strip().splitlines() or ["RuntimeError"])[-1]
+            all_results.append(-4)
+            return all_results, {
+                "error": truncatefn(str(err_tb)),
+                "inputs": str(err_case),
+                "expected": "no runtime error in unittest suite",
+                "error_code": -4,
+                "error_message": f"Runtime Error ({err_case}): {truncatefn(last_err)}",
+            }
+        except Exception as e:
+            signal.alarm(0)
+            if "timeoutexception" in repr(e).lower():
+                all_results.append(-3)
+                return all_results, {
+                    "error": repr(e),
+                    "error_code": -3,
+                    "error_message": "Time Limit Exceeded",
+                    "inputs": "unittest_harness",
+                    "expected": "complete within timeout",
+                }
+            all_results.append(-4)
+            return all_results, {
+                "error": repr(e),
+                "error_code": -4,
+                "error_message": f"Runtime Error: {truncatefn(repr(e))}",
+                "inputs": "unittest_harness",
+                "expected": "valid Python module",
+            }
+        finally:
+            signal.alarm(0)
+            faulthandler.disable()
+
+    return all_results, {"execution time": total_execution}
+
+
 def grade_call_based(
     code: str, all_inputs: list, all_outputs: list, fn_name: str, timeout: int
 ):
@@ -499,7 +582,23 @@ def run_test(sample, test=None, debug=False, timeout=6):
             if debug:
                 print(f"loading test code = {datetime.now().time()}")
 
-            if which_type == CODE_TYPE.call_based:
+            if which_type == CODE_TYPE.call_based and method_name == "__UNITTEST_HARNESS__":
+                signal.alarm(timeout)
+                try:
+                    results, metadata = grade_unittest_based(
+                        code=test,
+                        all_harnesses=in_outs["inputs"],
+                        timeout=timeout,
+                    )
+                    return results, metadata
+                except Exception as e:
+                    return [-4], {
+                        "error_code": -4,
+                        "error_message": f"Error during unittest harness: {e}",
+                    }
+                finally:
+                    signal.alarm(0)
+            elif which_type == CODE_TYPE.call_based:
                 signal.alarm(timeout)
                 try:
                     results, metadata = grade_call_based(

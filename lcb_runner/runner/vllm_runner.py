@@ -22,6 +22,21 @@ class VLLMRunner(BaseRunner):
         max_model_len = int(getattr(args, "max_model_len", 0) or 0)
         if max_model_len > 0:
             llm_kwargs["max_model_len"] = max_model_len
+        gpu_mem_util = float(getattr(args, "gpu_memory_utilization", 0.0) or 0.0)
+        if gpu_mem_util > 0.0:
+            llm_kwargs["gpu_memory_utilization"] = gpu_mem_util
+        quantization = getattr(args, "quantization", None) or os.environ.get("VLLM_QUANTIZATION")
+        if quantization and str(quantization).lower() not in {"none", "auto", ""}:
+            llm_kwargs["quantization"] = str(quantization)
+        elif str(quantization or "").lower() == "auto":
+            lower_path = str(model_tokenizer_path).lower()
+            if "awq" in lower_path:
+                llm_kwargs["quantization"] = "awq_marlin"
+            elif "gptq" in lower_path:
+                llm_kwargs["quantization"] = "gptq_marlin"
+        kv_cache_dtype = getattr(args, "kv_cache_dtype", None) or os.environ.get("VLLM_KV_CACHE_DTYPE")
+        if kv_cache_dtype and str(kv_cache_dtype).lower() not in {"auto", "none", ""}:
+            llm_kwargs["kv_cache_dtype"] = str(kv_cache_dtype)
         llm_kwargs["disable_async_output_proc"] = True
         vllm_device = getattr(args, "vllm_device", None) or os.environ.get("VLLM_DEVICE")
         if vllm_device and str(vllm_device).lower() not in {"auto", "none"}:
@@ -46,31 +61,93 @@ class VLLMRunner(BaseRunner):
             presence_penalty=0,
             stop=self.args.stop,
         )
+        self.last_batch_token_stats: list[dict[str, int | str]] = []
+        self.token_cache: dict[str, dict[str, int | str]] = {}
 
     def _run_single(self, prompt: str) -> list[str]:
         pass
 
+    @staticmethod
+    def _estimate_tokens_from_texts(prompt_text: str, completion_texts: list[str]) -> dict[str, int | str]:
+        prompt_tokens = max(1, (len(str(prompt_text)) + 3) // 4) if prompt_text else 0
+        completion_chars = sum(len(str(item or "")) for item in completion_texts)
+        completion_tokens = max(1, (completion_chars + 3) // 4) if completion_chars else 0
+        return {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "token_source": "cache_char_approx",
+        }
+
+    @staticmethod
+    def _extract_vllm_token_stats(vllm_output) -> dict[str, int | str]:
+        prompt_token_ids = getattr(vllm_output, "prompt_token_ids", None) or []
+        prompt_tokens = len(prompt_token_ids)
+        completion_tokens = sum(
+            len(getattr(item, "token_ids", None) or [])
+            for item in (getattr(vllm_output, "outputs", None) or [])
+        )
+        return {
+            "prompt_tokens": int(prompt_tokens),
+            "completion_tokens": int(completion_tokens),
+            "total_tokens": int(prompt_tokens) + int(completion_tokens),
+            "token_source": "vllm_exact",
+        }
+
+    def save_cache(self):
+        if self.args.use_cache and self.cache_path and self.cache is not None:
+            os.makedirs(os.path.dirname(self.cache_path) or ".", exist_ok=True)
+            tmp_path = f"{self.cache_path}.tmp.{os.getpid()}"
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                json.dump(self.cache, f, indent=2)
+            os.replace(tmp_path, self.cache_path)
+
     def run_batch(self, prompts: list[str]) -> list[list[str]]:
         outputs = [None for _ in prompts]
+        batch_stats: list[dict[str, int | str] | None] = [None for _ in prompts]
         remaining_prompts = []
         remaining_indices = []
+        # Only cache deterministic (temperature == 0.0) calls so multi-candidate
+        # stochastic sampling (Best-of-N, N_0, N_r) never collapses to duplicate cached text.
+        curr_temp = float(getattr(self.sampling_params, "temperature", 0.0) or 0.0)
+        cache_eligible = bool(self.args.use_cache and self.cache is not None and curr_temp <= 1e-8)
+
         for prompt_index, prompt in enumerate(prompts):
-            if self.args.use_cache and prompt in self.cache:
-                if len(self.cache[prompt]) == self.args.n:
-                    outputs[prompt_index] = self.cache[prompt]
+            cache_key = prompt if isinstance(prompt, str) else json.dumps(prompt, ensure_ascii=True)
+            if cache_eligible and cache_key in self.cache:
+                if len(self.cache[cache_key]) == self.args.n:
+                    outputs[prompt_index] = self.cache[cache_key]
+                    batch_stats[prompt_index] = self.token_cache.get(
+                        cache_key,
+                        self._estimate_tokens_from_texts(cache_key, self.cache[cache_key]),
+                    )
                     continue
             remaining_prompts.append(prompt)
             remaining_indices.append(prompt_index)
         if remaining_prompts:
             vllm_outputs = self.llm.generate(remaining_prompts, self.sampling_params)
-            if self.args.use_cache:
+            if cache_eligible:
                 assert len(remaining_prompts) == len(vllm_outputs)
                 for index, remaining_prompt, vllm_output in zip(
                     remaining_indices, remaining_prompts, vllm_outputs
                 ):
-                    self.cache[remaining_prompt] = [o.text for o in vllm_output.outputs]
-                    outputs[index] = [o.text for o in vllm_output.outputs]
+                    cache_key = (
+                        remaining_prompt
+                        if isinstance(remaining_prompt, str)
+                        else json.dumps(remaining_prompt, ensure_ascii=True)
+                    )
+                    texts = [o.text for o in vllm_output.outputs]
+                    stats = self._extract_vllm_token_stats(vllm_output)
+                    self.cache[cache_key] = texts
+                    self.token_cache[cache_key] = stats
+                    outputs[index] = texts
+                    batch_stats[index] = stats
             else:
                 for index, vllm_output in zip(remaining_indices, vllm_outputs):
                     outputs[index] = [o.text for o in vllm_output.outputs]
+                    batch_stats[index] = self._extract_vllm_token_stats(vllm_output)
+        self.last_batch_token_stats = [
+            stats if stats is not None else {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "token_source": "empty"}
+            for stats in batch_stats
+        ]
         return outputs

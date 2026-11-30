@@ -1,8 +1,10 @@
 import json
 import os
+import threading
 import time
 import hashlib
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
@@ -10,8 +12,11 @@ from typing import TYPE_CHECKING, Any
 from lcb_runner.dual_loop.prompts import (
     build_code_block_repair_prompt,
     build_code_from_spec_prompt,
+    build_contract_probe_prompt,
+    build_counterexample_attribution_prompt,
     build_counterexample_repair_prompt,
     build_direct_codegen_prompt,
+    build_executable_assertion_prompt,
     build_repair_prompt,
     build_reflexion_prompt,
     build_reflexion_repair_prompt,
@@ -28,7 +33,12 @@ from lcb_runner.dual_loop.prompts import (
 )
 from lcb_runner.dual_loop.property_oracle import (
     compile_property_clauses,
+    evaluate_candidate_on_probes,
+    evaluate_executable_assertions,
     evaluate_property_clauses,
+    parse_contract_probes,
+    parse_executable_assertions,
+    validate_assertions_on_public_tests,
 )
 from lcb_runner.dual_loop.spec import SpecPatch, SpecScore, StructuredSpec, VerifierFeedback
 from lcb_runner.lm_styles import LMStyle
@@ -45,6 +55,9 @@ _SCHEMA_META_LITERALS = (
     "corner_triggers",
     "must_not_assume",
     "checkable_properties",
+    "complexity_bounds",
+    "example_consistent",
+    "example_mismatches",
     "tie_break",
     "reference_strategy",
     "algorithmic_notes",
@@ -57,6 +70,7 @@ _SCHEMA_META_DISPLAY_TERMS = (
     "corner triggers",
     "must not assume",
     "checkable properties",
+    "complexity bounds",
     "tie break",
     "reference strategy",
     "algorithmic notes",
@@ -67,7 +81,9 @@ _HARD_SPEC_ISSUE_TYPES = {
     "missing_constraint",
     "missing_edge_case",
     "unsupported_assumption",
+    "unsupported_constraint",
     "weak_output_protocol",
+    "example_walkthrough_mismatch",
 }
 
 _AMBIGUITY_SPEC_ISSUE_TYPES = {"ambiguity", "ambiguous_decision_rule"}
@@ -84,12 +100,17 @@ class ProblemTrace:
     initial_spec_score: dict[str, Any] | None = None
     final_spec_score: dict[str, Any] | None = None
     property_clauses: list[dict[str, Any]] = field(default_factory=list)
+    executable_assertions: list[dict[str, Any]] = field(default_factory=list)
+    contract_probes: list[dict[str, Any]] = field(default_factory=list)
     spec_scores: list[dict[str, Any]] = field(default_factory=list)
     spec_issue_types: list[str] = field(default_factory=list)
+    residual_spec_issue_types: list[str] = field(default_factory=list)
     code_initial: str = ""
     final_code: str = ""
     verifier_feedbacks: list[dict[str, Any]] = field(default_factory=list)
+    transition_path: str = "no_loop_state_change"
     failure_attribution: str = "unknown"
+    failure_sub_attribution: str = ""
     failure_reason_tags: list[str] = field(default_factory=list)
     failure_attribution_confidence: float = 0.0
     failure_attribution_evidence: list[str] = field(default_factory=list)
@@ -112,6 +133,19 @@ class ProblemTrace:
     elapsed_seconds: float = 0.0
 
 
+@dataclass
+class _PendingLLMRequest:
+    prompt: str
+    formatted_prompt: Any
+    role: str
+    temperature: float | None
+    max_tokens: int | None
+    event: threading.Event = field(default_factory=threading.Event)
+    output: str = ""
+    usage: dict[str, int | str] = field(default_factory=dict)
+    error: BaseException | None = None
+
+
 class LLMAdapter:
     def __init__(self, args):
         self.args = args
@@ -123,6 +157,84 @@ class LLMAdapter:
         )
         self.runner = build_runner(args, self.model)
         self.total_call_count = 0
+        self._gpu_lock = threading.Lock()
+        self._queue_lock = threading.Lock()
+        self._pending_queue: list[_PendingLLMRequest] = []
+        self._max_batch_size = max(1, int(getattr(args, "wavefront_batch_size", 1) or 1))
+        self._coalesce_ms = max(0, int(getattr(args, "batch_coalesce_ms", 18) or 0))
+
+    def _build_usage_record(
+        self,
+        *,
+        role: str,
+        prompt: str,
+        output: str,
+        token_stat: dict[str, Any] | None,
+        call_index: int,
+    ) -> dict[str, int | str]:
+        if isinstance(token_stat, dict) and (
+            token_stat.get("prompt_tokens") or token_stat.get("completion_tokens")
+        ):
+            prompt_tokens = int(token_stat.get("prompt_tokens", 0) or 0)
+            completion_tokens = int(token_stat.get("completion_tokens", 0) or 0)
+            token_source = str(token_stat.get("token_source", "runner_exact"))
+        else:
+            prompt_tokens = max(1, (len(prompt) + 3) // 4) if prompt else 0
+            completion_tokens = max(1, (len(output) + 3) // 4) if output else 0
+            token_source = "char_approx"
+        return {
+            "role": role,
+            "prompt_chars": len(prompt),
+            "completion_chars": len(output),
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+            "token_source": token_source,
+            "call_index": call_index,
+        }
+
+    def generate_many(
+        self,
+        prompts: list[str],
+        *,
+        role: str = "generic",
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+    ) -> list[tuple[str, dict[str, int | str]]]:
+        if not prompts:
+            return []
+        if len(prompts) == 1:
+            return [
+                self.generate(
+                    prompts[0],
+                    role=role,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                )
+            ]
+        formatted_prompts = [self._format_prompt(p) for p in prompts]
+        with self._gpu_lock:
+            self._apply_sampling_overrides(temperature=temperature, max_tokens=max_tokens)
+            raw_batch = self.runner.run_batch(formatted_prompts)
+            batch_token_stats = getattr(self.runner, "last_batch_token_stats", None)
+            results: list[tuple[str, dict[str, int | str]]] = []
+            for idx, prompt in enumerate(prompts):
+                self.total_call_count += 1
+                output = raw_batch[idx][0] if idx < len(raw_batch) and raw_batch[idx] else ""
+                stat = (
+                    batch_token_stats[idx]
+                    if isinstance(batch_token_stats, list) and idx < len(batch_token_stats)
+                    else None
+                )
+                usage = self._build_usage_record(
+                    role=role,
+                    prompt=prompt,
+                    output=output,
+                    token_stat=stat,
+                    call_index=self.total_call_count,
+                )
+                results.append((output, usage))
+            return results
 
     def generate(
         self,
@@ -132,21 +244,123 @@ class LLMAdapter:
         temperature: float | None = None,
         max_tokens: int | None = None,
     ) -> tuple[str, dict[str, int | str]]:
-        self._apply_sampling_overrides(temperature=temperature, max_tokens=max_tokens)
-        self.total_call_count += 1
         formatted_prompt = self._format_prompt(prompt)
-        output = self.runner.run_batch([formatted_prompt])[0][0]
-        usage = {
-            "role": role,
-            "prompt_chars": len(prompt),
-            "completion_chars": len(output),
-            "call_index": self.total_call_count,
-        }
-        return output, usage
+        if self._max_batch_size <= 1:
+            with self._gpu_lock:
+                self._apply_sampling_overrides(temperature=temperature, max_tokens=max_tokens)
+                self.total_call_count += 1
+                call_idx = self.total_call_count
+                output = self.runner.run_batch([formatted_prompt])[0][0]
+                batch_token_stats = getattr(self.runner, "last_batch_token_stats", None)
+                stat = (
+                    batch_token_stats[0]
+                    if isinstance(batch_token_stats, list) and batch_token_stats
+                    else None
+                )
+                return output, self._build_usage_record(
+                    role=role,
+                    prompt=prompt,
+                    output=output,
+                    token_stat=stat,
+                    call_index=call_idx,
+                )
+
+        req = _PendingLLMRequest(
+            prompt=prompt,
+            formatted_prompt=formatted_prompt,
+            role=role,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        with self._queue_lock:
+            self._pending_queue.append(req)
+
+        while not req.event.is_set():
+            acquired = self._gpu_lock.acquire(timeout=0.05)
+            if not acquired:
+                req.event.wait(timeout=0.02)
+                continue
+            try:
+                if req.event.is_set():
+                    break
+                if self._coalesce_ms > 0:
+                    deadline = time.perf_counter() + (self._coalesce_ms / 1000.0)
+                    while time.perf_counter() < deadline:
+                        with self._queue_lock:
+                            if len(self._pending_queue) >= self._max_batch_size:
+                                break
+                        time.sleep(0.003)
+
+                with self._queue_lock:
+                    if not self._pending_queue:
+                        break
+                    head = self._pending_queue[0]
+                    head_key = (
+                        round(float(head.temperature), 4) if head.temperature is not None else None,
+                        int(head.max_tokens) if head.max_tokens is not None else None,
+                    )
+                    batch: list[_PendingLLMRequest] = []
+                    leftover: list[_PendingLLMRequest] = []
+                    for item in self._pending_queue:
+                        item_key = (
+                            round(float(item.temperature), 4) if item.temperature is not None else None,
+                            int(item.max_tokens) if item.max_tokens is not None else None,
+                        )
+                        if item_key == head_key and len(batch) < self._max_batch_size:
+                            batch.append(item)
+                        else:
+                            leftover.append(item)
+                    self._pending_queue = leftover
+
+                try:
+                    self._apply_sampling_overrides(
+                        temperature=batch[0].temperature,
+                        max_tokens=batch[0].max_tokens,
+                    )
+                    raw_outputs = self.runner.run_batch([item.formatted_prompt for item in batch])
+                    batch_token_stats = getattr(self.runner, "last_batch_token_stats", None)
+                    for idx, item in enumerate(batch):
+                        self.total_call_count += 1
+                        out_text = (
+                            raw_outputs[idx][0]
+                            if idx < len(raw_outputs) and raw_outputs[idx]
+                            else ""
+                        )
+                        stat = (
+                            batch_token_stats[idx]
+                            if isinstance(batch_token_stats, list) and idx < len(batch_token_stats)
+                            else None
+                        )
+                        item.output = out_text
+                        item.usage = self._build_usage_record(
+                            role=item.role,
+                            prompt=item.prompt,
+                            output=out_text,
+                            token_stat=stat,
+                            call_index=self.total_call_count,
+                        )
+                        item.event.set()
+                except BaseException as exc:
+                    for item in batch:
+                        item.error = exc
+                        item.event.set()
+            finally:
+                self._gpu_lock.release()
+
+        if req.error is not None:
+            raise req.error
+        return req.output, req.usage
+
+    def save_cache(self) -> None:
+        saver = getattr(self.runner, "save_cache", None)
+        if callable(saver):
+            with self._gpu_lock:
+                saver()
 
     def extract_code(self, output: str) -> str:
-        code = extract_code(output, self.model.model_style).strip()
-        return code or output.strip()
+        cleaned = output.split("</think>")[-1] if "</think>" in output else output
+        code = extract_code(cleaned, self.model.model_style).strip()
+        return code or cleaned.strip()
 
     def _format_prompt(self, prompt: str) -> str | list[dict[str, str]] | tuple[str, list[dict[str, str]]]:
         style = self.model.model_style
@@ -194,6 +408,9 @@ class LLMAdapter:
         if style == LMStyle.DeepSeekCodeInstruct:
             return f"### Instruction:\n{prompt.rstrip()}\n\n### Response:\n"
 
+        if style == LMStyle.DeepSeekR1:
+            return f"<｜begin▁of▁sentence｜><｜User｜>{prompt.rstrip()}<｜Assistant｜>"
+
         return prompt
 
     def _apply_sampling_overrides(
@@ -216,18 +433,105 @@ class DualLoopPipeline:
         self.args = args
         self.llm = llm or LLMAdapter(args)
         self.output_dir = self._make_output_dir()
+        self._tls = threading.local()
+        self._checkpoint_lock = threading.Lock()
+        max_eval_workers = max(1, int(getattr(args, "num_process_evaluate", 8) or 8))
+        self._verifier_semaphore = threading.BoundedSemaphore(max_eval_workers)
+
+    def _checkpoint_file_path(self) -> str | None:
+        if bool(getattr(self.args, "disable_checkpoint", False)):
+            return None
+        ckpt_dir = getattr(self.args, "checkpoint_dir", None) or getattr(
+            self.args, "cwd_output_dir", None
+        )
+        if not ckpt_dir:
+            return None
+        os.makedirs(ckpt_dir, exist_ok=True)
+        return os.path.join(str(ckpt_dir), "traces_checkpoint.jsonl")
+
+    @staticmethod
+    def _load_checkpoint_traces(ckpt_path: str | None) -> dict[str, ProblemTrace]:
+        restored: dict[str, ProblemTrace] = {}
+        if not ckpt_path or not os.path.exists(ckpt_path):
+            return restored
+        valid_fields = set(ProblemTrace.__dataclass_fields__.keys())
+        with open(ckpt_path, "r", encoding="utf-8") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if not stripped:
+                    continue
+                try:
+                    raw = json.loads(stripped)
+                except json.JSONDecodeError:
+                    continue
+                qid = str(raw.get("question_id", "")).strip()
+                if not qid:
+                    continue
+                filtered = {k: v for k, v in raw.items() if k in valid_fields}
+                restored[qid] = ProblemTrace(**filtered)
+        return restored
+
+    def _append_checkpoint_trace(self, ckpt_path: str | None, trace: ProblemTrace) -> None:
+        if not ckpt_path:
+            return
+        line = json.dumps(asdict(trace), ensure_ascii=True) + "\n"
+        with self._checkpoint_lock:
+            with open(ckpt_path, "a", encoding="utf-8") as handle:
+                handle.write(line)
+                handle.flush()
+                os.fsync(handle.fileno())
+
+    def _execute_problem_timed(self, problem: "CodeGenerationProblem", ckpt_path: str | None) -> ProblemTrace:
+        started_at = datetime.now()
+        trace = self._run_problem(problem)
+        trace.elapsed_seconds = (datetime.now() - started_at).total_seconds()
+        self._append_checkpoint_trace(ckpt_path, trace)
+        return trace
 
     def run(self, benchmark: list["CodeGenerationProblem"] | None = None) -> dict[str, Any]:
         benchmark = benchmark or self._load_benchmark()
-        traces: list[ProblemTrace] = []
-        generations: list[list[str]] = []
+        ckpt_path = self._checkpoint_file_path()
+        resume_enabled = not bool(getattr(self.args, "no_resume", False))
+        restored_by_qid = (
+            self._load_checkpoint_traces(ckpt_path) if resume_enabled else {}
+        )
 
-        for problem in benchmark:
-            started_at = datetime.now()
-            trace = self._run_problem(problem)
-            trace.elapsed_seconds = (datetime.now() - started_at).total_seconds()
-            traces.append(trace)
-            generations.append([trace.final_code])
+        traces_by_qid: dict[str, ProblemTrace] = dict(restored_by_qid)
+        pending_problems = [
+            problem
+            for problem in benchmark
+            if str(problem.question_id) not in traces_by_qid
+        ]
+
+        wavefront = max(1, int(getattr(self.args, "wavefront_batch_size", 1) or 1))
+        if wavefront <= 1 or len(pending_problems) <= 1:
+            for idx, problem in enumerate(pending_problems, start=1):
+                trace = self._execute_problem_timed(problem, ckpt_path)
+                traces_by_qid[str(problem.question_id)] = trace
+                if idx % 16 == 0 and hasattr(self.llm, "save_cache"):
+                    self.llm.save_cache()
+        else:
+            for start_idx in range(0, len(pending_problems), wavefront):
+                wave = pending_problems[start_idx : start_idx + wavefront]
+                with ThreadPoolExecutor(max_workers=len(wave)) as pool:
+                    wave_traces = list(
+                        pool.map(
+                            lambda prob: self._execute_problem_timed(prob, ckpt_path),
+                            wave,
+                        )
+                    )
+                for prob, trace in zip(wave, wave_traces):
+                    traces_by_qid[str(prob.question_id)] = trace
+                if hasattr(self.llm, "save_cache"):
+                    self.llm.save_cache()
+
+        if hasattr(self.llm, "save_cache"):
+            self.llm.save_cache()
+
+        traces: list[ProblemTrace] = [
+            traces_by_qid[str(problem.question_id)] for problem in benchmark
+        ]
+        generations: list[list[str]] = [[trace.final_code] for trace in traces]
 
         metrics = self._compute_metrics(benchmark, generations)
         self._apply_final_evaluation_to_traces(traces, metrics)
@@ -243,26 +547,52 @@ class DualLoopPipeline:
             raw_problem=problem.question_content,
         )
 
+        if self.args.pipeline_mode == "best_of_n":
+            best_result = self._run_best_of_n_baseline(problem)
+            trace.code_initial = best_result["initial_code"]
+            trace.final_code = best_result["code"]
+            trace.raw_codegen_output = best_result["raw_output"]
+            trace.effectiveness["codegen"] = self._build_codegen_effectiveness(
+                raw_output=trace.raw_codegen_output,
+                code=trace.final_code,
+                strategy="best_of_n_codegen",
+                candidate_count=best_result["candidate_count"],
+                selected_candidate_index=best_result["selected_candidate_index"],
+                selected_error_type=best_result["feedback"].error_type,
+            )
+            trace.effectiveness["best_of_n"] = best_result["summary"]
+            for usage in best_result["usages"]:
+                self._record_usage(trace, usage, "codegen")
+            self._record_stage_time(trace, "codegen", float(best_result["stage_time"]))
+            trace.verifier_feedbacks.append(asdict(best_result["feedback"]))
+            trace.passed = bool(best_result["feedback"].passed)
+            self._finalize_trace(trace)
+            return trace
+
         if self.args.pipeline_mode in {"baseline", "self_refine", "reflexion"}:
             initial_code = self._generate_code_baseline(problem)
+            b_meta = self._get_baseline_meta()
             trace.code_initial = initial_code
-            trace.raw_codegen_output = getattr(self, "_last_baseline_codegen_output", "")
+            trace.raw_codegen_output = str(b_meta.get("output", ""))
             trace.effectiveness["codegen"] = self._build_codegen_effectiveness(
                 raw_output=trace.raw_codegen_output,
                 code=initial_code,
                 strategy=f"{self.args.pipeline_mode}_codegen",
+                candidate_count=int(b_meta.get("candidate_count", 1) or 1),
+                selected_candidate_index=int(b_meta.get("selected_index", 1) or 1),
             )
-            self._record_usage(trace, getattr(self, "_last_baseline_codegen_usage", None), "codegen")
-            for extra_usage in getattr(self, "_last_baseline_codegen_extra_usages", []):
+            self._record_usage(trace, b_meta.get("usage"), "codegen")
+            for extra_usage in b_meta.get("extra_usages", []):
                 self._record_usage(trace, extra_usage, "codegen")
             self._record_stage_time(
                 trace,
                 "codegen",
-                float(getattr(self, "_last_baseline_codegen_stage_time", 0.0)),
+                float(b_meta.get("stage_time", 0.0) or 0.0),
             )
             if self.args.pipeline_mode == "baseline":
                 trace.final_code = initial_code
-                feedback = self._verify(problem, initial_code)
+                cached_fb = b_meta.get("feedback")
+                feedback = cached_fb if cached_fb is not None else self._verify(problem, initial_code)
                 trace.verifier_feedbacks.append(asdict(feedback))
                 trace.passed = feedback.passed
                 self._finalize_trace(trace)
@@ -318,7 +648,7 @@ class DualLoopPipeline:
         self._record_stage_time(
             trace, "spec_score_initial", getattr(initial_score, "_stage_time", 0.0)
         )
-        if self.args.pipeline_mode in {"loop_b", "full"}:
+        if self.args.pipeline_mode in {"loop_b", "full", "reopenable_full"}:
             should_run_sal, sal_reason = self._should_run_semantic_loop(initial_score)
             if should_run_sal:
                 spec, score_trace, refine_meta = self._refine_spec(problem, spec)
@@ -351,7 +681,7 @@ class DualLoopPipeline:
                 ]
 
         contract_candidates: list[dict[str, Any]] = []
-        if self.args.pipeline_mode in {"loop_b", "full"} and self._contract_search_enabled():
+        if self.args.pipeline_mode in {"loop_b", "full", "reopenable_full"} and self._contract_search_enabled():
             spec, contract_candidates, search_meta = self._search_contract_population(
                 problem, spec
             )
@@ -368,7 +698,7 @@ class DualLoopPipeline:
 
         precomputed_code: str | None = None
         if (
-            self.args.pipeline_mode in {"decomposition", "loop_b", "loop_a", "full"}
+            self.args.pipeline_mode in {"decomposition", "loop_b", "loop_a", "full", "reopenable_full"}
             and contract_candidates
             and self._contract_codegen_top_k() > 1
         ):
@@ -380,9 +710,10 @@ class DualLoopPipeline:
         trace.spec_final = asdict(spec)
         final_score = self._score_spec(problem, spec)
         trace.final_spec_score = asdict(final_score)
-        trace.property_clauses = [
-            clause.to_dict() for clause in compile_property_clauses(spec)
-        ]
+        if not bool(getattr(self.args, "disable_property_feedback", False)):
+            trace.property_clauses = [
+                clause.to_dict() for clause in compile_property_clauses(spec)
+            ]
         trace.raw_score_outputs.extend(
             getattr(
                 final_score,
@@ -391,6 +722,7 @@ class DualLoopPipeline:
             )
         )
         trace.spec_issue_types.extend(self._extract_spec_issue_types(final_score))
+        trace.residual_spec_issue_types = self._extract_residual_hard_spec_issues(final_score)
         trace.effectiveness["spec_score_final"] = self._build_spec_score_effectiveness(
             final_score,
             previous_score=initial_score,
@@ -401,6 +733,12 @@ class DualLoopPipeline:
         self._record_stage_time(
             trace, "spec_score_final", getattr(final_score, "_stage_time", 0.0)
         )
+
+        if (
+            bool(getattr(self.args, "enable_executable_contract_oracle", False))
+            and not bool(getattr(self.args, "disable_property_feedback", False))
+        ):
+            self._compile_and_validate_contract_oracle(problem, spec, trace)
 
         code = (
             precomputed_code
@@ -427,6 +765,30 @@ class DualLoopPipeline:
         self._record_stage_time(
             trace, "codegen", float(getattr(spec, "_last_codegen_stage_time", 0.0))
         )
+
+        if self.args.pipeline_mode == "reopenable_full":
+            spec, code, feedback_trace, reopen_meta = self._repair_code_reopenable(
+                problem, spec, code
+            )
+            trace.spec_final = asdict(spec)
+            trace.repair_iterations = max(0, len(feedback_trace) - 1)
+            trace.loop_a_iterations = len(feedback_trace)
+            trace.verifier_feedbacks.extend(feedback_trace)
+            trace.raw_repair_outputs.extend(getattr(spec, "_repair_outputs", []))
+            for usage in getattr(spec, "_repair_usages", []):
+                self._record_usage(trace, usage, "repair")
+            for usage in reopen_meta["spec_usages"]:
+                self._record_usage(trace, usage, "spec")
+            for duration in getattr(spec, "_repair_stage_times", []):
+                self._record_stage_time(trace, "repair", float(duration))
+            trace.effectiveness["repair_steps"] = list(
+                getattr(spec, "_repair_effectiveness", [])
+            )
+            trace.effectiveness["reopenable_irl"] = reopen_meta["summary"]
+            trace.final_code = code
+            trace.passed = bool(feedback_trace[-1]["passed"]) if feedback_trace else False
+            self._finalize_trace(trace)
+            return trace
 
         if self.args.pipeline_mode in {"loop_a", "full"}:
             code, feedback_trace = self._repair_code(problem, spec, code)
@@ -532,8 +894,9 @@ class DualLoopPipeline:
 
     def _score_spec(self, problem: "CodeGenerationProblem", spec: StructuredSpec) -> SpecScore:
         started_at = time.perf_counter()
+        include_examples = not bool(getattr(self.args, "disable_example_grounded_sal", False))
         output, usage = self.llm.generate(
-            build_spec_score_prompt(problem, spec),
+            build_spec_score_prompt(problem, spec, include_public_examples=include_examples),
             role="judge",
             temperature=self.args.judge_temperature,
             max_tokens=self.args.judge_max_tokens,
@@ -561,6 +924,60 @@ class DualLoopPipeline:
         score._extra_usages = extra_usages
         score._stage_time = time.perf_counter() - started_at
         return score
+
+    def _compile_and_validate_contract_oracle(
+        self,
+        problem: "CodeGenerationProblem",
+        spec: StructuredSpec,
+        trace: ProblemTrace,
+    ) -> None:
+        started_at = time.perf_counter()
+        assertion_output, assertion_usage = self.llm.generate(
+            build_executable_assertion_prompt(problem, spec),
+            role="contract_assertion_compile",
+            temperature=0.0,
+            max_tokens=self.args.spec_max_tokens,
+        )
+        trace.raw_spec_outputs.append(assertion_output)
+        self._record_usage(trace, assertion_usage, "spec")
+        candidate_assertions = parse_executable_assertions(assertion_output)
+        public_pairs = [
+            (str(case.input), str(case.output))
+            for case in list(getattr(problem, "public_test_cases", None) or [])
+        ]
+        retained_assertions, validation_records = validate_assertions_on_public_tests(
+            candidate_assertions,
+            public_pairs,
+        )
+        spec._executable_assertions = retained_assertions
+        trace.executable_assertions = [item.to_dict() for item in retained_assertions]
+
+        probes = []
+        probe_enabled = bool(getattr(self.args, "enable_contract_probes", True))
+        if probe_enabled:
+            probe_output, probe_usage = self.llm.generate(
+                build_contract_probe_prompt(problem, spec),
+                role="contract_probe_compile",
+                temperature=0.0,
+                max_tokens=self.args.spec_max_tokens,
+            )
+            trace.raw_spec_outputs.append(probe_output)
+            self._record_usage(trace, probe_usage, "spec")
+            functional = bool((problem.metadata or {}).get("func_name", None))
+            probes = parse_contract_probes(probe_output, functional=functional)
+            spec._contract_probes = probes
+            trace.contract_probes = [item.to_dict() for item in probes]
+
+        elapsed = time.perf_counter() - started_at
+        self._record_stage_time(trace, "contract_oracle_compile", elapsed)
+        trace.effectiveness["executable_contract_oracle"] = {
+            "enabled": True,
+            "synthesized_assertion_count": len(candidate_assertions),
+            "validated_assertion_count": len(retained_assertions),
+            "validation_records": validation_records,
+            "probe_count": len(probes),
+            "elapsed_seconds": round(elapsed, 4),
+        }
 
     @staticmethod
     def _normalize_issue_type(issue_type: str) -> str:
@@ -596,6 +1013,8 @@ class DualLoopPipeline:
     @classmethod
     def _has_hard_refine_signal(cls, score: SpecScore) -> bool:
         issue_types = cls._score_issue_types(score)
+        if not score.example_consistent or score.example_mismatches:
+            return True
         if score.missing_constraints or score.unsupported_constraints:
             return True
         if issue_types & _HARD_SPEC_ISSUE_TYPES:
@@ -613,6 +1032,7 @@ class DualLoopPipeline:
                     "no solution",
                     "edge",
                     "corner",
+                    "example",
                 )
             ):
                 return True
@@ -640,7 +1060,9 @@ class DualLoopPipeline:
         hard_type_count = len(issue_types & _HARD_SPEC_ISSUE_TYPES)
         grounded_ambiguity = 1 if cls._has_grounded_ambiguity_signal(score) else 0
         return (
-            len(score.missing_constraints)
+            len(score.example_mismatches)
+            + (1 if not score.example_consistent and not score.example_mismatches else 0)
+            + len(score.missing_constraints)
             + len(score.unsupported_constraints)
             + len(score.blocking_issues)
             + hard_type_count
@@ -653,6 +1075,11 @@ class DualLoopPipeline:
         if not score.parse_ok:
             return score
 
+        score.example_mismatches = cls._filter_schema_meta_items(score.example_mismatches)
+        if not score.example_mismatches and score.example_consistent is False:
+            # Retain explicit false only if backed by a grounded issue.
+            if not (score.missing_constraints or score.unsupported_constraints or score.blocking_issues):
+                score.example_consistent = True
         score.missing_constraints = cls._filter_schema_meta_items(score.missing_constraints)
         score.unsupported_constraints = cls._filter_schema_meta_items(score.unsupported_constraints)
         score.ambiguities = cls._filter_schema_meta_items(score.ambiguities)
@@ -672,7 +1099,12 @@ class DualLoopPipeline:
             score.target_fields = []
             score.edit_plan = []
             score.proposed_patch = {}
-            if not (score.missing_constraints or score.unsupported_constraints or score.ambiguities):
+            if not (
+                score.example_mismatches
+                or score.missing_constraints
+                or score.unsupported_constraints
+                or score.ambiguities
+            ):
                 score.blocking_issues = []
                 score.action = ""
         return score
@@ -755,6 +1187,16 @@ class DualLoopPipeline:
         if not changed_fields & set(self._material_spec_fields()):
             return False, "rejected_non_material_change"
 
+        if bool(getattr(self.args, "disable_acceptance_gate", False)):
+            return True, "accepted_gate_disabled"
+
+        previous_example_mismatches = len(previous_score.example_mismatches)
+        candidate_example_mismatches = len(candidate_score.example_mismatches)
+        if previous_score.example_consistent and not candidate_score.example_consistent:
+            return False, "rejected_example_consistency_regression"
+        if candidate_example_mismatches > previous_example_mismatches:
+            return False, "rejected_example_mismatch_increase"
+
         previous_unsupported = len(previous_score.unsupported_constraints)
         candidate_unsupported = len(candidate_score.unsupported_constraints)
         previous_missing = len(previous_score.missing_constraints)
@@ -777,6 +1219,12 @@ class DualLoopPipeline:
             and candidate_score.judge_confidence + 10 < previous_score.judge_confidence
         ):
             return False, "rejected_confidence_drop"
+
+        if (
+            (not previous_score.example_consistent and candidate_score.example_consistent)
+            or candidate_example_mismatches < previous_example_mismatches
+        ) and candidate_score.faithfulness >= previous_score.faithfulness:
+            return True, "accepted_resolved_example_mismatch"
 
         min_gain = int(getattr(self.args, "spec_min_improvement", 1))
         if (
@@ -847,6 +1295,7 @@ class DualLoopPipeline:
             "inputs",
             "outputs",
             "constraints",
+            "complexity_bounds",
             "rules",
             "edge_cases",
             "checkable_properties",
@@ -1054,7 +1503,34 @@ class DualLoopPipeline:
                     break
         return current, score_trace, refine_meta
 
+    def _set_baseline_meta(self, meta: dict[str, Any]) -> None:
+        self._tls.baseline_meta = meta
+
+    def _get_baseline_meta(self) -> dict[str, Any]:
+        return dict(getattr(self._tls, "baseline_meta", None) or {})
+
     def _generate_code_baseline(self, problem: "CodeGenerationProblem") -> str:
+        candidate_count = self._codegen_candidate_count()
+        if candidate_count > 1:
+            selected = self._select_best_codegen_candidate(
+                problem,
+                prompt=build_direct_codegen_prompt(problem),
+                spec=None,
+            )
+            self._set_baseline_meta(
+                {
+                    "output": selected["raw_output"],
+                    "usage": selected["usage"],
+                    "extra_outputs": selected["extra_outputs"],
+                    "extra_usages": selected["extra_usages"],
+                    "stage_time": selected["stage_time"],
+                    "candidate_count": selected["candidate_count"],
+                    "selected_index": selected["selected_candidate_index"],
+                    "feedback": selected["feedback"],
+                }
+            )
+            return selected["code"]
+
         started_at = time.perf_counter()
         output, usage = self.llm.generate(
             build_direct_codegen_prompt(problem),
@@ -1063,12 +1539,156 @@ class DualLoopPipeline:
             max_tokens=self.args.codegen_max_tokens,
         )
         code, extra_outputs, extra_usages = self._extract_valid_code(output)
-        self._last_baseline_codegen_output = output
-        self._last_baseline_codegen_usage = usage
-        self._last_baseline_codegen_extra_outputs = extra_outputs
-        self._last_baseline_codegen_extra_usages = extra_usages
-        self._last_baseline_codegen_stage_time = time.perf_counter() - started_at
+        self._set_baseline_meta(
+            {
+                "output": output,
+                "usage": usage,
+                "extra_outputs": extra_outputs,
+                "extra_usages": extra_usages,
+                "stage_time": time.perf_counter() - started_at,
+                "candidate_count": 1,
+                "selected_index": 1,
+                "feedback": None,
+            }
+        )
         return code
+
+    def _run_best_of_n_baseline(self, problem: "CodeGenerationProblem") -> dict[str, Any]:
+        started_at = time.perf_counter()
+        budget = max(
+            1,
+            int(
+                getattr(self.args, "best_of_n_candidates", 0)
+                or getattr(self.args, "codegen_num_candidates", 11)
+                or 11
+            ),
+        )
+        stop_early = bool(getattr(self.args, "best_of_n_stop_early", False))
+        prompt = build_direct_codegen_prompt(problem)
+        records: list[dict[str, Any]] = []
+        usages: list[dict[str, int | str]] = []
+        temp = max(0.2, float(self.args.codegen_temperature or 0.2)) if budget > 1 else self.args.codegen_temperature
+
+        if (
+            not stop_early
+            and budget > 1
+            and isinstance(LLMAdapter, type)
+            and isinstance(self.llm, LLMAdapter)
+        ):
+            batch_pairs = self.llm.generate_many(
+                [prompt] * budget,
+                role="best_of_n_codegen",
+                temperature=temp,
+                max_tokens=self.args.codegen_max_tokens,
+            )
+            for idx, (output, usage) in enumerate(batch_pairs):
+                usages.append(usage)
+                code, extra_outputs, extra_usages = self._extract_valid_code(output)
+                usages.extend(extra_usages)
+                feedback = (
+                    self._verify(problem, code)
+                    if code
+                    else self._invalid_codegen_feedback(
+                        "Candidate could not be parsed into valid Python code."
+                    )
+                )
+                output_sig = (
+                    " ".join((feedback.output or "").strip().split())
+                    if not feedback.passed
+                    else "__PUBLIC_PASSED__"
+                )
+                cand_toks = int(usage.get("total_tokens", 0) or 0) + sum(
+                    int(u.get("total_tokens", 0) or 0) for u in extra_usages
+                )
+                records.append(
+                    {
+                        "candidate_index": idx + 1,
+                        "raw_output": output,
+                        "extra_outputs": extra_outputs,
+                        "code": code,
+                        "feedback": feedback,
+                        "output_sig": output_sig,
+                        "total_tokens": cand_toks,
+                    }
+                )
+        else:
+            for idx in range(budget):
+                output, usage = self.llm.generate(
+                    prompt,
+                    role="best_of_n_codegen",
+                    temperature=temp,
+                    max_tokens=self.args.codegen_max_tokens,
+                )
+                usages.append(usage)
+                code, extra_outputs, extra_usages = self._extract_valid_code(output)
+                usages.extend(extra_usages)
+                feedback = (
+                    self._verify(problem, code)
+                    if code
+                    else self._invalid_codegen_feedback(
+                        "Candidate could not be parsed into valid Python code."
+                    )
+                )
+                output_sig = (
+                    " ".join((feedback.output or "").strip().split())
+                    if not feedback.passed
+                    else "__PUBLIC_PASSED__"
+                )
+                cand_toks = int(usage.get("total_tokens", 0) or 0) + sum(
+                    int(u.get("total_tokens", 0) or 0) for u in extra_usages
+                )
+                records.append(
+                    {
+                        "candidate_index": idx + 1,
+                        "raw_output": output,
+                        "extra_outputs": extra_outputs,
+                        "code": code,
+                        "feedback": feedback,
+                        "output_sig": output_sig,
+                        "total_tokens": cand_toks,
+                    }
+                )
+                if stop_early and feedback.passed:
+                    break
+
+        sig_counts = Counter(item["output_sig"] for item in records if item["code"])
+        best_record = min(
+            records,
+            key=lambda item: (
+                *self._candidate_feedback_rank(item["feedback"]),
+                -sig_counts.get(item["output_sig"], 0),
+                int(item["candidate_index"]),
+            ),
+        )
+        return {
+            "initial_code": records[0]["code"] if records else "",
+            "code": str(best_record["code"]),
+            "raw_output": str(best_record["raw_output"]),
+            "feedback": best_record["feedback"],
+            "candidate_count": len(records),
+            "selected_candidate_index": int(best_record["candidate_index"]),
+            "usages": usages,
+            "stage_time": time.perf_counter() - started_at,
+            "summary": {
+                "budget": budget,
+                "stop_early": stop_early,
+                "generated_candidates": len(records),
+                "public_pass_candidates": sum(1 for r in records if r["feedback"].passed),
+                "selected_candidate_index": int(best_record["candidate_index"]),
+                "candidates": [
+                    {
+                        "candidate_index": int(r["candidate_index"]),
+                        "code": str(r["code"]),
+                        "passed": bool(r["feedback"].passed),
+                        "error_type": str(r["feedback"].error_type),
+                        "feedback_rank": list(self._candidate_feedback_rank(r["feedback"])),
+                        "output_sig": str(r["output_sig"]),
+                        "total_tokens": int(r.get("total_tokens", 0)),
+                    }
+                    for r in records
+                ],
+            },
+        }
 
     def _codegen_candidate_count(self) -> int:
         return max(1, int(getattr(self.args, "codegen_num_candidates", 1) or 1))
@@ -1143,6 +1763,7 @@ class DualLoopPipeline:
         return {
             "outputs",
             "constraints",
+            "complexity_bounds",
             "rules",
             "edge_cases",
             "checkable_properties",
@@ -1412,9 +2033,16 @@ class DualLoopPipeline:
 
     @staticmethod
     def _property_violation_weight(property_type: str) -> float:
+        if str(property_type).startswith("exec_assertion:"):
+            return 3.0
+        if property_type in {"probe_time_limit_exceeded", "probe_runtime_error"}:
+            return 3.5
+        if str(property_type).startswith("probe_"):
+            return 2.5
         weights = {
             "same_multiset": 3.0,
             "sorted_order": 2.5,
+            "distinct_output": 2.5,
             "same_length": 2.0,
             "numeric_output": 2.0,
             "boolean_output": 2.0,
@@ -1431,6 +2059,12 @@ class DualLoopPipeline:
                 continue
             score += self._property_violation_weight(str(item.get("property_type", "")))
         return round(score, 4)
+
+    @staticmethod
+    def _probe_violation_count(feedback: VerifierFeedback) -> int:
+        metadata = feedback.raw_metadata or {}
+        probe_items = metadata.get("probe_property_feedbacks") or []
+        return len(probe_items) if isinstance(probe_items, list) else 0
 
     def _candidate_feedback_rank(self, feedback: VerifierFeedback) -> tuple[Any, ...]:
         error_priority = {
@@ -1453,8 +2087,10 @@ class DualLoopPipeline:
             self._token_count_delta(feedback.output, feedback.expected),
         )
         empty_output_penalty = 1 if feedback.error_type == "wrong_answer" and not (feedback.output or "").strip() else 0
+        probe_violations = self._probe_violation_count(feedback)
         return (
             0 if feedback.passed else 1,
+            probe_violations,
             -passed_ratio,
             -passed_count,
             -failure_progress,
@@ -1526,7 +2162,7 @@ class DualLoopPipeline:
                 }
             )
 
-            if feedback.passed:
+            if feedback.passed and self._probe_violation_count(feedback) == 0:
                 break
 
         best_record = min(
@@ -1887,8 +2523,15 @@ class DualLoopPipeline:
         stagnant_attempts = 0
         pending_step: dict[str, Any] | None = None
 
+        repair_candidate_count = self._repair_candidate_count()
+        cached_feedback: VerifierFeedback | None = None
+
         for attempt_idx in range(self.args.repair_max_iters):
-            feedback = self._verify(problem, current_code)
+            if cached_feedback is None:
+                feedback = self._verify(problem, current_code)
+            else:
+                feedback = cached_feedback
+                cached_feedback = None
             feedback_trace.append(asdict(feedback))
             if pending_step is not None:
                 repair_effectiveness.append(
@@ -1935,6 +2578,99 @@ class DualLoopPipeline:
                     reflections,
                 )
                 role = "reflexion_repair"
+
+            if repair_candidate_count > 1:
+                candidate_records: list[dict[str, Any]] = []
+                for cand_idx in range(repair_candidate_count):
+                    repair_output, usage = self.llm.generate(
+                        prompt,
+                        role=role,
+                        temperature=min(
+                            0.8,
+                            self.args.repair_temperature
+                            + 0.2 * stagnant_attempts
+                            + 0.05 * cand_idx,
+                        ),
+                        max_tokens=self.args.codegen_max_tokens,
+                    )
+                    raw_repair_outputs.append(repair_output)
+                    repair_usages.append(usage)
+                    cand_code, extra_outputs, extra_usages = self._extract_valid_code(
+                        repair_output
+                    )
+                    raw_repair_outputs.extend(extra_outputs)
+                    repair_usages.extend(extra_usages)
+                    if not cand_code:
+                        cand_fb = self._invalid_codegen_feedback(
+                            "Repair candidate could not be parsed into valid Python code."
+                        )
+                        cand_reason = "invalid_candidate"
+                    elif cand_code == current_code:
+                        cand_fb = self._invalid_codegen_feedback(
+                            "Repair candidate repeated the current failing program."
+                        )
+                        cand_reason = "unchanged_candidate"
+                    else:
+                        cand_fb = self._verify(problem, cand_code)
+                        cand_reason = "candidate_changed"
+                    candidate_records.append(
+                        {
+                            "candidate_index": cand_idx + 1,
+                            "code": cand_code,
+                            "feedback": cand_fb,
+                            "reason": cand_reason,
+                        }
+                    )
+                    if cand_fb.passed:
+                        break
+                repair_stage_times.append(time.perf_counter() - started_at)
+                selected = min(
+                    candidate_records,
+                    key=lambda item: self._candidate_feedback_rank(item["feedback"]),
+                )
+                next_code = str(selected["code"])
+                selected_fb: VerifierFeedback = selected["feedback"]
+                if not next_code or next_code == current_code:
+                    repair_effectiveness.append(
+                        self._build_repair_effectiveness(
+                            attempt_index=attempt_idx + 1,
+                            strategy=role,
+                            before_code=current_code,
+                            after_code=next_code,
+                            before_feedback=feedback,
+                            effect="no_effect",
+                            reason=str(selected["reason"]),
+                        )
+                    )
+                    stagnant_attempts += 1
+                    continue
+                step = self._build_repair_effectiveness(
+                    attempt_index=attempt_idx + 1,
+                    strategy=role,
+                    before_code=current_code,
+                    after_code=next_code,
+                    before_feedback=feedback,
+                    effect="pending",
+                    reason="candidate_changed",
+                )
+                step["candidate_count"] = len(candidate_records)
+                step["selected_candidate_index"] = int(selected["candidate_index"])
+                repair_effectiveness.append(
+                    self._finalize_repair_effectiveness(step, after_feedback=selected_fb)
+                )
+                current_code = next_code
+                if selected_fb.passed:
+                    feedback_trace.append(asdict(selected_fb))
+                    return current_code, feedback_trace, {
+                        "raw_repair_outputs": raw_repair_outputs,
+                        "repair_usages": repair_usages,
+                        "stage_times": repair_stage_times,
+                        "effectiveness_steps": repair_effectiveness,
+                        "reflections": reflections,
+                    }
+                cached_feedback = selected_fb
+                stagnant_attempts = 0
+                continue
 
             repair_output, usage = self.llm.generate(
                 prompt,
@@ -1989,7 +2725,7 @@ class DualLoopPipeline:
             current_code = next_code
             stagnant_attempts = 0
 
-        final_feedback = self._verify(problem, current_code)
+        final_feedback = cached_feedback or self._verify(problem, current_code)
         feedback_trace.append(asdict(final_feedback))
         if pending_step is not None:
             repair_effectiveness.append(
@@ -2223,6 +2959,180 @@ class DualLoopPipeline:
         spec._repair_effectiveness = repair_effectiveness
         return current_code, feedback_trace
 
+    def _repair_code_reopenable(
+        self,
+        problem: "CodeGenerationProblem",
+        seed_spec: StructuredSpec,
+        code: str,
+    ) -> tuple[StructuredSpec, str, list[dict[str, Any]], dict[str, Any]]:
+        """Budget-matched reopenable-contract IRL starting from the same (s*, C^(0))."""
+        feedback_trace: list[dict[str, Any]] = []
+        repair_effectiveness: list[dict[str, Any]] = []
+        spec_usages: list[dict[str, int | str]] = []
+        current_spec = seed_spec
+        current_code = code
+        stagnant_attempts = 0
+        reopen_attempts = 0
+        reopen_accepted = 0
+        drifted_fields: set[str] = set()
+        cached_feedback: VerifierFeedback | None = None
+        round_budget = max(2, self._repair_candidate_count())
+        self._ensure_repair_buffers(seed_spec)
+
+        for attempt_idx in range(self.args.repair_max_iters):
+            feedback = (
+                self._verify(problem, current_code, spec=current_spec)
+                if cached_feedback is None
+                else cached_feedback
+            )
+            cached_feedback = None
+            feedback_trace.append(asdict(feedback))
+            if feedback.passed:
+                seed_spec._repair_effectiveness = repair_effectiveness
+                return current_spec, current_code, feedback_trace, {
+                    "spec_usages": spec_usages,
+                    "summary": {
+                        "round_call_budget": round_budget,
+                        "reopen_attempts": reopen_attempts,
+                        "reopen_accepted": reopen_accepted,
+                        "drifted_fields": sorted(drifted_fields),
+                    },
+                }
+
+            started_at = time.perf_counter()
+            # Spend 1 call of the round budget reopening the contract from verifier failure
+            reopen_attempts += 1
+            patch_raw, patch_usage = self.llm.generate(
+                build_post_failure_spec_refine_prompt(problem, current_spec, feedback),
+                role="reopenable_spec_patch",
+                temperature=self.args.spec_temperature,
+                max_tokens=self.args.spec_max_tokens,
+            )
+            spec_usages.append(patch_usage)
+            patch = SpecPatch.from_llm_output(patch_raw)
+            patch_ok, _ = self._validate_contract_search_patch(patch, current_spec)
+            if patch_ok:
+                next_spec = patch.apply(current_spec)
+                for fname in patch.touched_fields():
+                    if getattr(current_spec, fname) != getattr(next_spec, fname):
+                        drifted_fields.add(fname)
+                current_spec = next_spec
+                reopen_accepted += 1
+
+            # Spend remaining (round_budget - 1) calls repairing code under mutated contract
+            code_budget = max(1, round_budget - 1)
+            prompt = build_repair_prompt(
+                problem,
+                current_spec,
+                current_code,
+                feedback,
+                require_change=stagnant_attempts > 0,
+            )
+            candidate_records: list[dict[str, Any]] = []
+            for cand_idx in range(code_budget):
+                repair_output, usage = self.llm.generate(
+                    prompt,
+                    role="reopenable_repair",
+                    temperature=min(
+                        0.8,
+                        self.args.repair_temperature
+                        + 0.2 * stagnant_attempts
+                        + 0.05 * cand_idx,
+                    ),
+                    max_tokens=self.args.codegen_max_tokens,
+                )
+                seed_spec._repair_outputs.append(repair_output)
+                seed_spec._repair_usages.append(usage)
+                cand_code, extra_outputs, extra_usages = self._extract_valid_code(
+                    repair_output
+                )
+                seed_spec._repair_outputs.extend(extra_outputs)
+                seed_spec._repair_usages.extend(extra_usages)
+                if not cand_code:
+                    cand_fb = self._invalid_codegen_feedback("Invalid Python repair candidate.")
+                    cand_reason = "invalid_candidate"
+                elif cand_code == current_code:
+                    cand_fb = self._invalid_codegen_feedback("Unchanged repair candidate.")
+                    cand_reason = "unchanged_candidate"
+                else:
+                    cand_fb = self._verify(problem, cand_code, spec=current_spec)
+                    cand_reason = "candidate_changed"
+                candidate_records.append(
+                    {
+                        "candidate_index": cand_idx + 1,
+                        "code": cand_code,
+                        "feedback": cand_fb,
+                        "reason": cand_reason,
+                    }
+                )
+                if cand_fb.passed:
+                    break
+            seed_spec._repair_stage_times.append(time.perf_counter() - started_at)
+
+            selected = min(
+                candidate_records,
+                key=lambda item: self._candidate_feedback_rank(item["feedback"]),
+            )
+            next_code = str(selected["code"])
+            selected_fb: VerifierFeedback = selected["feedback"]
+            if not next_code or next_code == current_code:
+                repair_effectiveness.append(
+                    self._build_repair_effectiveness(
+                        attempt_index=attempt_idx + 1,
+                        strategy="reopenable_repair",
+                        before_code=current_code,
+                        after_code=next_code,
+                        before_feedback=feedback,
+                        effect="no_effect",
+                        reason=str(selected["reason"]),
+                    )
+                )
+                stagnant_attempts += 1
+                continue
+
+            step = self._build_repair_effectiveness(
+                attempt_index=attempt_idx + 1,
+                strategy="reopenable_repair",
+                before_code=current_code,
+                after_code=next_code,
+                before_feedback=feedback,
+                effect="pending",
+                reason="candidate_changed",
+            )
+            step["candidate_count"] = len(candidate_records)
+            step["reopen_patch_accepted"] = patch_ok
+            repair_effectiveness.append(
+                self._finalize_repair_effectiveness(step, after_feedback=selected_fb)
+            )
+            current_code = next_code
+            if selected_fb.passed:
+                feedback_trace.append(asdict(selected_fb))
+                seed_spec._repair_effectiveness = repair_effectiveness
+                return current_spec, current_code, feedback_trace, {
+                    "spec_usages": spec_usages,
+                    "summary": {
+                        "round_call_budget": round_budget,
+                        "reopen_attempts": reopen_attempts,
+                        "reopen_accepted": reopen_accepted,
+                        "drifted_fields": sorted(drifted_fields),
+                    },
+                }
+            cached_feedback = selected_fb
+            stagnant_attempts = 0
+
+        final_fb = cached_feedback or self._verify(problem, current_code, spec=current_spec)
+        feedback_trace.append(asdict(final_fb))
+        seed_spec._repair_effectiveness = repair_effectiveness
+        return current_spec, current_code, feedback_trace, {
+            "spec_usages": spec_usages,
+            "summary": {
+                "round_call_budget": round_budget,
+                "reopen_attempts": reopen_attempts,
+                "reopen_accepted": reopen_accepted,
+                "drifted_fields": sorted(drifted_fields),
+            },
+        }
+
     @staticmethod
     def _build_counterexample_summary(feedback: VerifierFeedback) -> str:
         input_text = (feedback.input or "").strip()
@@ -2353,6 +3263,7 @@ class DualLoopPipeline:
             "inputs",
             "outputs",
             "constraints",
+            "complexity_bounds",
             "rules",
             "edge_cases",
             "checkable_properties",
@@ -2651,12 +3562,13 @@ class DualLoopPipeline:
             )
 
         try:
-            results, metadata = check_correctness(
-                evaluation_sample,
-                code,
-                timeout=self.args.timeout,
-                debug=False,
-            )
+            with self._verifier_semaphore:
+                results, metadata = check_correctness(
+                    evaluation_sample,
+                    code,
+                    timeout=self.args.timeout,
+                    debug=False,
+                )
         except Exception as exc:
             results = [-5]
             metadata = {
@@ -2666,7 +3578,25 @@ class DualLoopPipeline:
             }
         metadata = self._enrich_verifier_metadata(results, metadata)
         passed = bool(results) and all(result is True for result in results)
+        property_disabled = bool(getattr(self.args, "disable_property_feedback", False))
         if passed:
+            if spec is not None and not property_disabled:
+                probes = list(getattr(spec, "_contract_probes", None) or [])
+                if probes:
+                    clauses = compile_property_clauses(spec)
+                    exec_assertions = list(getattr(spec, "_executable_assertions", None) or [])
+                    probe_fbs = evaluate_candidate_on_probes(
+                        problem,
+                        code,
+                        probes,
+                        clauses=clauses,
+                        executable_assertions=exec_assertions,
+                        timeout=max(1, min(int(self.args.timeout or 6), 4)),
+                    )
+                    if probe_fbs:
+                        metadata["probe_property_feedbacks"] = [
+                            item.to_dict() for item in probe_fbs
+                        ]
             return VerifierFeedback(
                 passed=True,
                 error_type="accepted",
@@ -2705,7 +3635,7 @@ class DualLoopPipeline:
             violated_spec_items.append("Checkable Properties: solution must run within the time limit")
 
         property_feedbacks: list[dict[str, Any]] = []
-        if spec is not None and error_type == "wrong_answer":
+        if spec is not None and error_type == "wrong_answer" and not property_disabled:
             clauses = compile_property_clauses(spec)
             property_feedbacks = [
                 feedback_item.to_dict()
@@ -2716,6 +3646,14 @@ class DualLoopPipeline:
                     raw_input=str(metadata.get("inputs", "")),
                 )
             ]
+            exec_assertions = list(getattr(spec, "_executable_assertions", None) or [])
+            if exec_assertions:
+                for exec_fb in evaluate_executable_assertions(
+                    exec_assertions,
+                    raw_input=str(metadata.get("inputs", "")),
+                    actual_output=str(metadata.get("output", "")),
+                ):
+                    property_feedbacks.append(exec_fb.to_dict())
             for property_feedback in property_feedbacks:
                 violated_spec_items.append(
                     f"Property {property_feedback.get('property_type', 'unknown')}: "
@@ -2838,9 +3776,22 @@ class DualLoopPipeline:
             "average_loop_a_iterations": self._average_attr(traces, "loop_a_iterations"),
             "average_prompt_chars": self._average_token_usage(traces, "prompt_chars"),
             "average_completion_chars": self._average_token_usage(traces, "completion_chars"),
+            "average_prompt_tokens": self._average_token_usage(traces, "prompt_tokens"),
+            "average_completion_tokens": self._average_token_usage(traces, "completion_tokens"),
+            "average_total_tokens": self._average_token_usage(traces, "total_tokens"),
             "average_elapsed_seconds": self._average_attr(traces, "elapsed_seconds"),
+            "transition_path_counts": dict(
+                Counter(trace.transition_path for trace in traces)
+            ),
             "failure_attribution_counts": dict(
                 Counter(trace.failure_attribution for trace in traces)
+            ),
+            "failure_sub_attribution_counts": dict(
+                Counter(
+                    trace.failure_sub_attribution
+                    for trace in traces
+                    if trace.failure_sub_attribution
+                )
             ),
             "failure_reason_counts": dict(
                 Counter(
@@ -3020,13 +3971,41 @@ class DualLoopPipeline:
 
     def _finalize_trace(self, trace: ProblemTrace) -> None:
         trace.spec_issue_types = sorted(set(trace.spec_issue_types))
+        trace.residual_spec_issue_types = sorted(set(trace.residual_spec_issue_types))
         self._populate_trace_counters(trace)
+        trace.transition_path = self._compute_transition_path(trace)
         (
             trace.failure_attribution,
             trace.failure_reason_tags,
             trace.failure_attribution_confidence,
             trace.failure_attribution_evidence,
         ) = self._attribute_failure(trace)
+
+    @staticmethod
+    def _compute_transition_path(trace: ProblemTrace) -> str:
+        sal_changed = any(
+            bool(step.get("accepted") or step.get("artifact_changed"))
+            for step in (trace.effectiveness.get("spec_refine_steps") or [])
+        ) or (
+            bool(trace.spec_initial)
+            and bool(trace.spec_final)
+            and trace.spec_initial != trace.spec_final
+        )
+        irl_changed = any(
+            bool(step.get("code_changed"))
+            for step in (trace.effectiveness.get("repair_steps") or [])
+        ) or (
+            bool(trace.code_initial)
+            and bool(trace.final_code)
+            and trace.code_initial != trace.final_code
+        )
+        if sal_changed and irl_changed:
+            return "sal_and_irl_state_changed"
+        if sal_changed:
+            return "sal_state_changed"
+        if irl_changed:
+            return "irl_state_changed"
+        return "no_loop_state_change"
 
     def _populate_trace_counters(self, trace: ProblemTrace) -> None:
         trace.spec_calls = max(trace.spec_calls, len(trace.raw_spec_outputs))
@@ -3042,9 +4021,20 @@ class DualLoopPipeline:
             + trace.codegen_calls
             + trace.repair_calls
         )
+        prompt_chars = int(trace.token_usage.get("prompt_chars", 0))
+        completion_chars = int(trace.token_usage.get("completion_chars", 0))
+        prompt_tokens = int(trace.token_usage.get("prompt_tokens", 0))
+        completion_tokens = int(trace.token_usage.get("completion_tokens", 0))
+        if prompt_tokens == 0 and prompt_chars > 0:
+            prompt_tokens = max(1, (prompt_chars + 3) // 4)
+        if completion_tokens == 0 and completion_chars > 0:
+            completion_tokens = max(1, (completion_chars + 3) // 4)
         trace.token_usage = {
-            "prompt_chars": int(trace.token_usage.get("prompt_chars", 0)),
-            "completion_chars": int(trace.token_usage.get("completion_chars", 0)),
+            "prompt_chars": prompt_chars,
+            "completion_chars": completion_chars,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
         }
 
     def _record_usage(
@@ -3060,12 +4050,26 @@ class DualLoopPipeline:
             trace.codegen_calls += 1
         elif role == "repair":
             trace.repair_calls += 1
-        trace.token_usage["prompt_chars"] = int(trace.token_usage.get("prompt_chars", 0)) + int(
-            usage.get("prompt_chars", 0)
-        )
+        p_chars = int(usage.get("prompt_chars", 0) or 0)
+        c_chars = int(usage.get("completion_chars", 0) or 0)
+        p_toks = int(usage.get("prompt_tokens", 0) or 0)
+        c_toks = int(usage.get("completion_tokens", 0) or 0)
+        if p_toks == 0 and p_chars > 0:
+            p_toks = max(1, (p_chars + 3) // 4)
+        if c_toks == 0 and c_chars > 0:
+            c_toks = max(1, (c_chars + 3) // 4)
+        trace.token_usage["prompt_chars"] = int(trace.token_usage.get("prompt_chars", 0)) + p_chars
         trace.token_usage["completion_chars"] = int(
             trace.token_usage.get("completion_chars", 0)
-        ) + int(usage.get("completion_chars", 0))
+        ) + c_chars
+        trace.token_usage["prompt_tokens"] = int(trace.token_usage.get("prompt_tokens", 0)) + p_toks
+        trace.token_usage["completion_tokens"] = int(
+            trace.token_usage.get("completion_tokens", 0)
+        ) + c_toks
+        trace.token_usage["total_tokens"] = (
+            int(trace.token_usage.get("prompt_tokens", 0))
+            + int(trace.token_usage.get("completion_tokens", 0))
+        )
 
     def _record_stage_time(self, trace: ProblemTrace, stage: str, duration: float) -> None:
         if duration <= 0:
@@ -3081,6 +4085,7 @@ class DualLoopPipeline:
         final_sas = int(final_score.get("overall", 0) or 0)
 
         if trace.passed:
+            trace.failure_sub_attribution = "solved"
             if final_sas > initial_sas and trace.repair_iterations > 0:
                 reasons.extend(["resolved_by_loop_b", "resolved_by_loop_a"])
             elif final_sas > initial_sas:
@@ -3092,18 +4097,27 @@ class DualLoopPipeline:
             evidence.append("verifier_passed")
             return "solved", reasons, 1.0, evidence
 
-        if trace.pipeline_mode in {"baseline", "self_refine", "reflexion"}:
+        if trace.pipeline_mode in {"baseline", "best_of_n", "self_refine", "reflexion"}:
+            last_error = "unknown_failure"
             if trace.verifier_feedbacks:
                 last_feedback = trace.verifier_feedbacks[-1]
-                reasons.append(last_feedback.get("error_type", "unknown_failure"))
-                evidence.append(f"last_error:{last_feedback.get('error_type', 'unknown_failure')}")
+                last_error = str(last_feedback.get("error_type", "unknown_failure"))
+                reasons.append(last_error)
+                evidence.append(f"last_error:{last_error}")
+            trace.failure_sub_attribution = (
+                "algorithmic_or_complexity_bottleneck"
+                if last_error == "time_limit_exceeded"
+                else "contract_violating_impl_bug"
+            )
             return "implementation_induced", reasons, 0.6, evidence
 
         attribution_mode = str(getattr(self.args, "attribution_mode", "legacy") or "legacy")
-        if attribution_mode == "conservative":
+        if attribution_mode in {"conservative", "counterexample_v2"}:
             return self._attribute_failure_conservative(trace, final_sas=final_sas)
 
-        if final_sas < self.args.spec_score_threshold:
+        cutoff = int(getattr(self.args, "attribution_sas_threshold", 78) or 78)
+        if final_sas < cutoff:
+            trace.failure_sub_attribution = "spec_fault"
             reasons.append("low_final_sas")
             if trace.spec_issue_types:
                 reasons.extend(trace.spec_issue_types)
@@ -3111,10 +4125,17 @@ class DualLoopPipeline:
             evidence.append(f"final_sas:{final_sas}")
             return "spec_induced", reasons, 0.7, evidence
 
+        last_err = "unknown_failure"
         if trace.verifier_feedbacks:
             last_feedback = trace.verifier_feedbacks[-1]
-            reasons.append(last_feedback.get("error_type", "unknown_failure"))
-            evidence.append(f"last_error:{last_feedback.get('error_type', 'unknown_failure')}")
+            last_err = str(last_feedback.get("error_type", "unknown_failure"))
+            reasons.append(last_err)
+            evidence.append(f"last_error:{last_err}")
+        trace.failure_sub_attribution = (
+            "algorithmic_or_complexity_bottleneck"
+            if last_err == "time_limit_exceeded"
+            else "contract_violating_impl_bug"
+        )
         return "implementation_induced", reasons, 0.6, evidence
 
     def _attribute_failure_conservative(
@@ -3123,15 +4144,34 @@ class DualLoopPipeline:
         *,
         final_sas: int,
     ) -> tuple[str, list[str], float, list[str]]:
+        """Decoupled residual-evidence attribution fixing the v1 threshold/accumulation bias."""
         reasons: list[str] = []
         evidence: list[str] = []
-        threshold = int(getattr(self.args, "spec_score_threshold", 80) or 80)
-        margin = max(0, int(getattr(self.args, "attribution_spec_margin", 5) or 0))
+        # Decoupled from spec_score_threshold (e.g., 90) so normal SAS=80-84 solved-grade
+        # contracts are not conflated with genuine specification failures.
+        threshold = int(getattr(self.args, "attribution_sas_threshold", 78) or 78)
+        margin = max(0, int(getattr(self.args, "attribution_spec_margin", 3) or 3))
         low_confidence_cutoff = threshold - margin
         high_confidence_cutoff = threshold + margin
-        has_spec_signal = bool(trace.spec_issue_types)
+
+        final_score = trace.final_spec_score or {}
+        residual_hard_issues = list(trace.residual_spec_issue_types)
+        if not residual_hard_issues and not final_score.get("issue_types") and final_sas <= low_confidence_cutoff:
+            residual_hard_issues = [
+                issue
+                for issue in trace.spec_issue_types
+                if self._normalize_issue_type(issue) in _HARD_SPEC_ISSUE_TYPES
+            ]
+        example_inconsistent = final_score.get("example_consistent") is False or bool(
+            final_score.get("example_mismatches")
+        )
+        if example_inconsistent and "example_walkthrough_mismatch" not in residual_hard_issues:
+            residual_hard_issues.append("example_walkthrough_mismatch")
+
+        has_hard_spec_signal = bool(residual_hard_issues or example_inconsistent)
         has_impl_signal = bool(trace.verifier_feedbacks)
         last_feedback = trace.verifier_feedbacks[-1] if trace.verifier_feedbacks else {}
+        last_error = str(last_feedback.get("error_type", "unknown_failure")) if last_feedback else ""
         property_violation_count = sum(
             len(feedback.get("property_feedbacks", []) or [])
             for feedback in trace.verifier_feedbacks
@@ -3144,33 +4184,57 @@ class DualLoopPipeline:
             evidence.append(f"property_violations:{property_violation_count}")
         if violated_spec_count:
             evidence.append(f"violated_spec_items:{violated_spec_count}")
-        if trace.spec_issue_types:
-            evidence.extend(f"spec_issue:{issue}" for issue in trace.spec_issue_types)
+        if residual_hard_issues:
+            evidence.extend(f"spec_issue:{issue}" for issue in residual_hard_issues)
         if last_feedback:
-            evidence.append(f"last_error:{last_feedback.get('error_type', 'unknown_failure')}")
+            evidence.append(f"last_error:{last_error}")
         evidence.append(f"final_sas:{final_sas}")
 
-        if final_sas <= low_confidence_cutoff and has_spec_signal:
-            reasons.append("low_final_sas_strong")
-            reasons.extend(trace.spec_issue_types)
-            confidence = 0.85 if property_violation_count or violated_spec_count else 0.75
+        # 1. Explicit example contradiction or low-SAS contract with unresolved hard semantic gaps
+        if example_inconsistent or (final_sas <= low_confidence_cutoff and has_hard_spec_signal):
+            trace.failure_sub_attribution = "spec_fault"
+            reasons.append("low_final_sas_strong" if final_sas <= low_confidence_cutoff else "example_mismatch")
+            reasons.extend(residual_hard_issues)
+            confidence = 0.85 if (example_inconsistent or property_violation_count or violated_spec_count) else 0.75
             return "spec_induced", reasons, confidence, evidence
 
-        if final_sas >= high_confidence_cutoff and has_impl_signal:
-            reasons.append(last_feedback.get("error_type", "unknown_failure"))
-            confidence = 0.8 if not (property_violation_count or violated_spec_count) else 0.65
-            return "implementation_induced", reasons, confidence, evidence
+        # 2. Execution crashes (RE), timeouts (TLE), or explicit contract-clause violations under an adequate contract
+        if has_impl_signal and final_sas >= threshold:
+            if last_error == "time_limit_exceeded":
+                trace.failure_sub_attribution = "algorithmic_or_complexity_bottleneck"
+                reasons.extend(["time_limit_exceeded", "adequate_contract_complexity_miss"])
+                return "implementation_induced", reasons, 0.85, evidence
+            if last_error in {"runtime_error", "verifier_error", "invalid_candidate"}:
+                trace.failure_sub_attribution = "contract_violating_impl_bug"
+                reasons.extend([last_error, "adequate_contract_execution_crash"])
+                return "implementation_induced", reasons, 0.85, evidence
+            if property_violation_count > 0:
+                trace.failure_sub_attribution = "contract_violating_impl_bug"
+                reasons.extend([last_error or "wrong_answer", "explicit_property_violation"])
+                return "implementation_induced", reasons, 0.82, evidence
+            if final_sas >= high_confidence_cutoff or not has_hard_spec_signal:
+                # Wrong answer with high/clean contract: distinguish multi-round stagnation (algorithmic) vs local bug
+                trace.failure_sub_attribution = (
+                    "algorithmic_or_complexity_bottleneck"
+                    if trace.repair_iterations >= 2
+                    else "contract_violating_impl_bug"
+                )
+                reasons.append(last_error or "wrong_answer")
+                confidence = 0.8 if final_sas >= high_confidence_cutoff else 0.72
+                return "implementation_induced", reasons, confidence, evidence
 
+        # 3. Borderline / mixed evidence: abstain conservatively as unknown
+        trace.failure_sub_attribution = "unknown"
         if final_sas < threshold:
             reasons.append("borderline_or_low_sas")
-        if has_spec_signal:
-            reasons.extend(trace.spec_issue_types)
+        if has_hard_spec_signal:
+            reasons.extend(residual_hard_issues)
         if has_impl_signal:
-            reasons.append(last_feedback.get("error_type", "unknown_failure"))
-        if has_spec_signal and has_impl_signal:
+            reasons.append(last_error or "unknown_failure")
+        if has_hard_spec_signal and has_impl_signal:
             reasons.append("mixed_visible_signals")
             return "unknown", reasons, 0.5, evidence
-        elif not has_spec_signal and not has_impl_signal:
+        if not has_hard_spec_signal and not has_impl_signal:
             reasons.append("insufficient_visible_evidence")
             return "unknown", reasons, 0.2, evidence
         return "unknown", reasons, 0.4, evidence
@@ -3217,6 +4281,8 @@ class DualLoopPipeline:
 
     def _extract_spec_issue_types(self, score: SpecScore) -> list[str]:
         issue_types: list[str] = list(score.issue_types)
+        if not score.example_consistent or score.example_mismatches:
+            issue_types.append("example_walkthrough_mismatch")
         if score.missing_constraints:
             issue_types.append("missing_constraint")
         if score.unsupported_constraints:
@@ -3224,6 +4290,21 @@ class DualLoopPipeline:
         if score.ambiguities:
             issue_types.append("ambiguity")
         return sorted(set(issue_types))
+
+    @classmethod
+    def _extract_residual_hard_spec_issues(cls, score: SpecScore) -> list[str]:
+        issues: set[str] = set()
+        if not score.example_consistent or score.example_mismatches:
+            issues.add("example_walkthrough_mismatch")
+        if score.missing_constraints:
+            issues.add("missing_constraint")
+        if score.unsupported_constraints:
+            issues.add("unsupported_assumption")
+        for raw in score.issue_types:
+            norm = cls._normalize_issue_type(raw)
+            if norm in _HARD_SPEC_ISSUE_TYPES:
+                issues.add(norm)
+        return sorted(issues)
 
     def _make_output_dir(self) -> str:
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")

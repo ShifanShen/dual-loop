@@ -1970,5 +1970,367 @@ class DualLoopPipelineTests(unittest.TestCase):
         self.assertEqual(by_name["full_dual_loop"]["cost_ratio_llm_calls_vs_baseline"], 8.0)
 
 
+class NeurIPS27V2UpgradeTests(unittest.TestCase):
+    def make_args(self, output_root: str) -> Namespace:
+        return DualLoopPipelineTests().make_args(output_root)
+
+    def test_example_grounded_sal_prompt_and_gate(self):
+        from lcb_runner.dual_loop.prompts import build_spec_score_prompt
+
+        problem = make_problem()
+        spec = StructuredSpec(
+            task="Two sum",
+            complexity_bounds=["N <= 1e5 requires O(N)"],
+            rules=["Return two indices"],
+        )
+        prompt = build_spec_score_prompt(problem, spec, include_public_examples=True)
+        self.assertIn("Visible I/O Examples", prompt)
+        self.assertIn("[2,7,11,15]", prompt)
+
+        prompt_no_ex = build_spec_score_prompt(problem, spec, include_public_examples=False)
+        self.assertNotIn("Visible I/O Examples", prompt_no_ex)
+
+        bad_score = SpecScore.from_llm_output(
+            json.dumps(
+                {
+                    "coverage": 85,
+                    "faithfulness": 88,
+                    "precision": 82,
+                    "overall": 85,
+                    "example_consistent": False,
+                    "example_mismatches": ["Spec says 1-indexed but Example 1 outputs 0 1"],
+                    "requires_refine": True,
+                    "target_fields": ["outputs"],
+                    "edit_plan": ["Specify 0-based indices"],
+                }
+            )
+        )
+        self.assertFalse(bad_score.example_consistent)
+        self.assertTrue(DualLoopPipeline._has_hard_refine_signal(bad_score))
+
+    def test_tier2_executable_assertions_and_zero_fp_public_gate(self):
+        from lcb_runner.dual_loop.property_oracle import (
+            evaluate_executable_assertions,
+            is_safe_python_snippet,
+            parse_contract_probes,
+            parse_executable_assertions,
+            validate_assertions_on_public_tests,
+        )
+
+        unsafe_ok, unsafe_reason = is_safe_python_snippet("import os\ndef check_bad(x, y): return True, ''")
+        self.assertFalse(unsafe_ok)
+        self.assertIn("forbidden_import", unsafe_reason)
+
+        llm_code = """```python
+def check_two_indices(raw_input: str, actual_output: str):
+    parts = actual_output.strip().split()
+    if len(parts) != 2:
+        return False, "must output exactly two indices"
+    i, j = int(parts[0]), int(parts[1])
+    if i == j or i < 0 or j < 0:
+        return False, "indices must be distinct and non-negative"
+    return True, ""
+
+def check_overly_strict_false_positive(raw_input: str, actual_output: str):
+    # Rejects valid index 0 on purpose to test zero-false-positive gate
+    parts = [int(x) for x in actual_output.strip().split()]
+    if 0 in parts:
+        return False, "wrongly assumed 1-based indexing"
+    return True, ""
+```"""
+        assertions = parse_executable_assertions(llm_code)
+        self.assertEqual(len(assertions), 2)
+
+        retained, records = validate_assertions_on_public_tests(
+            assertions,
+            [("[2,7,11,15]\n9", "0 1")],
+        )
+        self.assertEqual(len(retained), 1)
+        self.assertEqual(retained[0].name, "check_two_indices")
+        self.assertFalse(records[1]["retained"])
+
+        violations = evaluate_executable_assertions(
+            retained,
+            raw_input="[2,7,11,15]\n9",
+            actual_output="0 0",
+        )
+        self.assertEqual(len(violations), 1)
+        self.assertEqual(violations[0].property_type, "exec_assertion:check_two_indices")
+
+        probe_json = json.dumps(
+            {
+                "corner_probes": [
+                    {"name": "two_elements", "trigger": "minimal array", "input": "[3,3]\n6"}
+                ],
+                "scale_generator": "def build_scale_input() -> str:\n    arr = ','.join(['1']*50)\n    return f'[{arr}]\\n2'",
+            }
+        )
+        probes = parse_contract_probes(probe_json, functional=False)
+        self.assertEqual(len(probes), 2)
+        self.assertEqual(probes[1].kind, "scale_stress")
+
+    @patch("lcb_runner.dual_loop.pipeline.LLMAdapter")
+    def test_decoupled_attribution_fixes_high_threshold_misclassification(self, mock_adapter_cls):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = self.make_args(tmpdir)
+            args.spec_score_threshold = 90
+            args.attribution_mode = "conservative"
+            args.attribution_sas_threshold = 78
+            args.attribution_spec_margin = 3
+            mock_adapter_cls.return_value.model.model_repr = "fake-model"
+            pipeline = DualLoopPipeline(args)
+
+            # Previously SAS=84 <= 87 with resolved initial 'ambiguity' was mislabeled spec_induced!
+            trace = ProblemTrace(
+                question_id="q_tle",
+                question_title="Fast Sum",
+                pipeline_mode="full",
+                raw_problem="problem",
+                initial_spec_score={"overall": 80, "ambiguities": ["minor wording"]},
+                final_spec_score={"overall": 84, "issue_types": [], "requires_refine": False},
+                spec_issue_types=["ambiguity"],
+                residual_spec_issue_types=[],
+                verifier_feedbacks=[{"passed": False, "error_type": "time_limit_exceeded"}],
+            )
+            pipeline._finalize_trace(trace)
+            self.assertEqual(trace.failure_attribution, "implementation_induced")
+            self.assertEqual(
+                trace.failure_sub_attribution,
+                "algorithmic_or_complexity_bottleneck",
+            )
+
+    @patch("lcb_runner.dual_loop.pipeline.LLMAdapter")
+    def test_best_of_n_and_reopenable_contract_modes(self, mock_adapter_cls):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = self.make_args(tmpdir)
+            args.pipeline_mode = "best_of_n"
+            args.best_of_n_candidates = 3
+            mock_adapter = mock_adapter_cls.return_value
+            mock_adapter.model.model_repr = "fake-model"
+            mock_adapter.generate.side_effect = [
+                ("```python\nprint('wrong')\n```", {"prompt_tokens": 10, "completion_tokens": 5}),
+                ("```python\nprint('0 1')\n```", {"prompt_tokens": 10, "completion_tokens": 5}),
+                ("```python\nprint('0 1')\n```", {"prompt_tokens": 10, "completion_tokens": 5}),
+            ]
+            mock_adapter.extract_code.side_effect = (
+                lambda s: s.replace("```python", "").replace("```", "").strip()
+            )
+            pipeline = DualLoopPipeline(args)
+            problem = make_problem()
+
+            with patch.object(
+                pipeline,
+                "_verify",
+                side_effect=[
+                    VerifierFeedback(passed=False, error_type="wrong_answer", field="Rules", message="wa", output="9 9"),
+                    VerifierFeedback(passed=True, error_type="accepted", field="checkable_subset", message="ok"),
+                    VerifierFeedback(passed=True, error_type="accepted", field="checkable_subset", message="ok"),
+                ],
+            ):
+                trace = pipeline._run_problem(problem)
+
+            self.assertTrue(trace.passed)
+            self.assertEqual(trace.final_code, "print('0 1')")
+            self.assertEqual(trace.token_usage["total_tokens"], 45)
+
+            # Now verify budget-matched reopenable_full spends exact round_budget (1 spec + 2 code = 3 calls)
+            args_reopen = self.make_args(tmpdir)
+            args_reopen.pipeline_mode = "reopenable_full"
+            args_reopen.repair_max_iters = 1
+            args_reopen.repair_num_candidates = 3
+            reopen_pipe = DualLoopPipeline(args_reopen)
+            reopen_pipe.llm.generate.side_effect = [
+                (json.dumps({"rules": [" indices must be 0-based "]}), {"prompt_tokens": 20, "completion_tokens": 8}),
+                ("```python\nprint('still_bad')\n```", {"prompt_tokens": 20, "completion_tokens": 8}),
+                ("```python\nprint('0 1')\n```", {"prompt_tokens": 20, "completion_tokens": 8}),
+            ]
+            reopen_pipe.llm.extract_code.side_effect = (
+                lambda s: s.replace("```python", "").replace("```", "").strip()
+            )
+            seed_spec = StructuredSpec(task="Two sum", rules=["return indices"])
+            with patch.object(
+                reopen_pipe,
+                "_verify",
+                side_effect=[
+                    VerifierFeedback(passed=False, error_type="wrong_answer", field="Rules", message="wa"),
+                    VerifierFeedback(passed=False, error_type="wrong_answer", field="Rules", message="wa2"),
+                    VerifierFeedback(passed=True, error_type="accepted", field="checkable_subset", message="ok"),
+                ],
+            ):
+                mutated_spec, fixed_code, fb_trace, meta = reopen_pipe._repair_code_reopenable(
+                    problem, seed_spec, "print('init')"
+                )
+            self.assertEqual(fixed_code, "print('0 1')")
+            self.assertEqual(meta["summary"]["reopen_accepted"], 1)
+            self.assertEqual(meta["summary"]["drifted_fields"], ["rules"])
+            self.assertEqual(len(meta["spec_usages"]) + len(seed_spec._repair_usages), 3)
+
+    def test_audit_pack_cohens_kappa_and_unittest_harness(self):
+        from scripts.prepare_manual_audit_pack import compute_cohens_kappa
+        from lcb_runner.evaluation.testing_util import run_test
+
+        kappa_perfect = compute_cohens_kappa(
+            ["solved", "spec_induced", "implementation_induced"],
+            ["solved", "spec_induced", "implementation_induced"],
+        )
+        self.assertEqual(kappa_perfect, 1.0)
+
+        sample = {
+            "input_output": json.dumps(
+                {
+                    "inputs": [
+                        "import unittest\nclass TestTask(unittest.TestCase):\n    def test_add(self):\n        self.assertEqual(task_func(2, 3), 5)\n"
+                    ],
+                    "outputs": ["OK"],
+                    "fn_name": "__UNITTEST_HARNESS__",
+                }
+            )
+        }
+        res_ok, _ = run_test(sample, test="def task_func(a, b):\n    return a + b\n", debug=False, timeout=3)
+        self.assertEqual(res_ok, [True])
+        res_fail, meta_fail = run_test(sample, test="def task_func(a, b):\n    return a - b\n", debug=False, timeout=3)
+        self.assertEqual(res_fail, [False])
+        self.assertEqual(meta_fail["error_code"], -2)
+
+    @patch("lcb_runner.dual_loop.pipeline.build_runner")
+    @patch("lcb_runner.dual_loop.pipeline.resolve_language_model")
+    def test_wavefront_dynamic_batching_coalesces_concurrent_problems(
+        self, mock_resolve_model, mock_build_runner
+    ):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = self.make_args(tmpdir)
+            args.pipeline_mode = "baseline"
+            args.wavefront_batch_size = 6
+            args.batch_coalesce_ms = 30
+            args.cwd_output_dir = os.path.join(tmpdir, "wave_out")
+
+            mock_resolve_model.return_value = types.SimpleNamespace(
+                model_style=LMStyle.CodeQwenInstruct,
+                model_repr="fake-qwen",
+            )
+            batch_sizes: list[int] = []
+
+            def fake_run_batch(prompts):
+                batch_sizes.append(len(prompts))
+                mock_runner.last_batch_token_stats = [
+                    {"prompt_tokens": 20, "completion_tokens": 10, "token_source": "vllm_exact"}
+                    for _ in prompts
+                ]
+                return [[f"```python\nprint({i})\n```"] for i in range(len(prompts))]
+
+            mock_runner = mock_build_runner.return_value
+            mock_runner.sampling_params = types.SimpleNamespace(temperature=0.2, max_tokens=512)
+            mock_runner.run_batch.side_effect = fake_run_batch
+
+            adapter = LLMAdapter(args)
+            pipeline = DualLoopPipeline(args, llm=adapter)
+            problems = [make_problem(f"q{i}") for i in range(6)]
+
+            with patch.object(
+                pipeline,
+                "_verify",
+                return_value=VerifierFeedback(
+                    passed=True,
+                    error_type="accepted",
+                    field="checkable_subset",
+                    message="ok",
+                ),
+            ), patch.object(
+                pipeline,
+                "_compute_metrics",
+                return_value=[{"pass@1": 1.0}, {i: [[True]] for i in range(6)}, [[json.dumps({})] for _ in range(6)]],
+            ):
+                summary = pipeline.run(benchmark=problems)
+
+            self.assertEqual(summary["num_problems"], 6)
+            self.assertEqual(summary["pass_at_1"], 1.0)
+            self.assertEqual(summary["average_total_tokens"], 30.0)
+            # Coalescer packs concurrent requests so fewer than 6 separate GPU batches run
+            self.assertGreater(max(batch_sizes), 1)
+            self.assertEqual(sum(batch_sizes), 6)
+
+    @patch("lcb_runner.dual_loop.pipeline.LLMAdapter")
+    def test_per_problem_checkpoint_resume_skips_completed_problems(self, mock_adapter_cls):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            args = self.make_args(tmpdir)
+            args.pipeline_mode = "baseline"
+            args.cwd_output_dir = os.path.join(tmpdir, "ckpt_run")
+            mock_adapter_cls.return_value.model.model_repr = "fake-model"
+            pipeline = DualLoopPipeline(args)
+            problems = [make_problem("q1"), make_problem("q2"), make_problem("q3")]
+
+            # Pre-seed q1 as already finished in traces_checkpoint.jsonl
+            ckpt_path = pipeline._checkpoint_file_path()
+            preseeded = ProblemTrace(
+                question_id="q1",
+                question_title="Two Sum",
+                pipeline_mode="baseline",
+                raw_problem="p1",
+                code_initial="print('cached_q1')",
+                final_code="print('cached_q1')",
+                passed=True,
+            )
+            pipeline._append_checkpoint_trace(ckpt_path, preseeded)
+
+            executed_qids: list[str] = []
+
+            def fake_run_problem(prob):
+                executed_qids.append(prob.question_id)
+                return ProblemTrace(
+                    question_id=prob.question_id,
+                    question_title=prob.question_title,
+                    pipeline_mode="baseline",
+                    raw_problem=prob.question_content,
+                    code_initial=f"print('{prob.question_id}')",
+                    final_code=f"print('{prob.question_id}')",
+                    passed=True,
+                )
+
+            with patch.object(pipeline, "_run_problem", side_effect=fake_run_problem), patch.object(
+                pipeline,
+                "_compute_metrics",
+                return_value=[{"pass@1": 1.0}, {0: [[True]], 1: [[True]], 2: [[True]]}, [[json.dumps({})] for _ in range(3)]],
+            ):
+                summary = pipeline.run(benchmark=problems)
+
+            self.assertEqual(executed_qids, ["q2", "q3"])
+            self.assertEqual(summary["num_problems"], 3)
+            with open(os.path.join(args.cwd_output_dir, "traces.json"), "r", encoding="utf-8") as f:
+                saved_traces = json.load(f)
+            self.assertEqual([t["question_id"] for t in saved_traces], ["q1", "q2", "q3"])
+            self.assertEqual(saved_traces[0]["final_code"], "print('cached_q1')")
+
+    def test_offline_pareto_slicer_and_r1_think_stripping(self):
+        from scripts.slice_best_of_n_pareto import compute_pareto_rows_from_results
+
+        # Verify DeepSeek-R1 <think> block with braces does not corrupt JSON extraction
+        r1_spec_raw = '<think>\nLet me analyze {"dummy": 1} first.\n</think>\n{"task": "clean task", "rules": ["r1"]}'
+        parsed_spec = StructuredSpec.from_llm_output(r1_spec_raw)
+        self.assertTrue(parsed_spec.parse_ok)
+        self.assertEqual(parsed_spec.task, "clean task")
+
+        traces = [
+            {
+                "question_id": "q1",
+                "effectiveness": {
+                    "best_of_n": {
+                        "candidates": [
+                            {"candidate_index": 1, "code": "c_bad", "passed": False, "feedback_rank": [1, 0], "output_sig": "err", "total_tokens": 100},
+                            {"candidate_index": 2, "code": "c_good", "passed": True, "feedback_rank": [0, 0], "output_sig": "__PUBLIC_PASSED__", "total_tokens": 120},
+                            {"candidate_index": 3, "code": "c_good", "passed": True, "feedback_rank": [0, 0], "output_sig": "__PUBLIC_PASSED__", "total_tokens": 110},
+                        ]
+                    }
+                },
+            }
+        ]
+        lookup = {("q1", "c_bad"): False, ("q1", "c_good"): True}
+        rows = compute_pareto_rows_from_results(traces, [1, 2, 3], lookup)
+        self.assertEqual(rows[0]["final_pass_rate"], 0.0)
+        self.assertEqual(rows[0]["average_total_tokens"], 100.0)
+        self.assertEqual(rows[1]["final_pass_rate"], 1.0)
+        self.assertEqual(rows[1]["average_total_tokens"], 220.0)
+        self.assertEqual(rows[2]["average_total_tokens"], 330.0)
+
+
 if __name__ == "__main__":
     unittest.main()

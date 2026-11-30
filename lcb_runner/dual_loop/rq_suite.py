@@ -18,6 +18,13 @@ class SuiteRunConfig:
     pipeline_mode: str
     disable_counterexample_repair: bool = False
     disable_rewrite_repair: bool = False
+    disable_example_grounded_sal: bool = False
+    disable_acceptance_gate: bool = False
+    disable_property_feedback: bool = False
+    enable_executable_contract_oracle: bool | None = None
+    best_of_n_candidates: int | None = None
+    codegen_num_candidates: int | None = None
+    repair_num_candidates: int | None = None
     spec_max_iters: int | None = None
     repair_max_iters: int | None = None
     spec_score_threshold: int | None = None
@@ -35,10 +42,39 @@ def build_rq_suite_plan(
     include_repair_ablations: bool = False,
     include_budget_ablations: bool = False,
     include_adaptive_ablations: bool = False,
+    include_neurips27_v2_ablations: bool = False,
+    suite_preset: str | None = None,
     adaptive_sal_threshold: float = 85.0,
 ) -> list[SuiteRunConfig]:
+    if suite_preset == "compact_cross_benchmark":
+        return [
+            SuiteRunConfig(CORE_SUITE_NAME, "baseline_direct", "baseline", codegen_num_candidates=1, repair_num_candidates=1),
+            SuiteRunConfig("compute_matched_baselines", "best_of_16_public_verifier", "best_of_n", best_of_n_candidates=16),
+            SuiteRunConfig(CORE_SUITE_NAME, "self_refine_style", "self_refine"),
+            SuiteRunConfig(CORE_SUITE_NAME, "reflexion_style", "reflexion"),
+            SuiteRunConfig("v2_contract_ablations", "full_v2_executable_oracle", "full", enable_executable_contract_oracle=True),
+        ]
+    if suite_preset == "cross_model":
+        return [
+            SuiteRunConfig(CORE_SUITE_NAME, "baseline_direct", "baseline", codegen_num_candidates=1, repair_num_candidates=1),
+            SuiteRunConfig("compute_matched_baselines", "best_of_16_public_verifier", "best_of_n", best_of_n_candidates=16),
+            SuiteRunConfig(CORE_SUITE_NAME, "reflexion_style", "reflexion"),
+            SuiteRunConfig("v2_contract_ablations", "full_v2_executable_oracle", "full", enable_executable_contract_oracle=True),
+        ]
+    if suite_preset == "reasoning_model":
+        return [
+            SuiteRunConfig(CORE_SUITE_NAME, "baseline_direct", "baseline", codegen_num_candidates=1, repair_num_candidates=1),
+            SuiteRunConfig(CORE_SUITE_NAME, "reflexion_style", "reflexion"),
+            SuiteRunConfig("v2_contract_ablations", "full_v2_executable_oracle", "full", enable_executable_contract_oracle=True),
+        ]
     plan = [
-        SuiteRunConfig(CORE_SUITE_NAME, "baseline_direct", "baseline"),
+        SuiteRunConfig(
+            CORE_SUITE_NAME,
+            "baseline_direct",
+            "baseline",
+            codegen_num_candidates=1,
+            repair_num_candidates=1,
+        ),
         SuiteRunConfig(CORE_SUITE_NAME, "decomposition_only", "decomposition"),
         SuiteRunConfig(CORE_SUITE_NAME, "self_refine_style", "self_refine"),
         SuiteRunConfig(CORE_SUITE_NAME, "reflexion_style", "reflexion"),
@@ -122,6 +158,53 @@ def build_rq_suite_plan(
             ]
         )
 
+    if include_neurips27_v2_ablations:
+        plan.extend(
+            [
+                # Single Best-of-24 pool run: scripts/slice_best_of_n_pareto.py
+                # slices K in {1, 2, 4, 8, 11, 16, 24} offline at zero extra GPU cost.
+                SuiteRunConfig(
+                    "compute_matched_baselines",
+                    "best_of_24_token_matched",
+                    "best_of_n",
+                    best_of_n_candidates=24,
+                ),
+                SuiteRunConfig(
+                    "v2_contract_ablations",
+                    "full_no_example_grounding",
+                    "full",
+                    disable_example_grounded_sal=True,
+                    enable_executable_contract_oracle=True,
+                ),
+                SuiteRunConfig(
+                    "v2_contract_ablations",
+                    "full_no_acceptance_gate",
+                    "full",
+                    disable_acceptance_gate=True,
+                    enable_executable_contract_oracle=True,
+                ),
+                SuiteRunConfig(
+                    "v2_contract_ablations",
+                    "full_no_property_feedback",
+                    "full",
+                    disable_property_feedback=True,
+                    enable_executable_contract_oracle=False,
+                ),
+                SuiteRunConfig(
+                    "v2_contract_ablations",
+                    "reopenable_contract_budget_matched",
+                    "reopenable_full",
+                    enable_executable_contract_oracle=True,
+                ),
+                SuiteRunConfig(
+                    "v2_contract_ablations",
+                    "full_v2_executable_oracle",
+                    "full",
+                    enable_executable_contract_oracle=True,
+                ),
+            ]
+        )
+
     return plan
 
 
@@ -131,6 +214,17 @@ def apply_run_config(base_args: Namespace, config: SuiteRunConfig) -> Namespace:
     args.run_tag = config.run_name
     args.disable_counterexample_repair = config.disable_counterexample_repair
     args.disable_rewrite_repair = config.disable_rewrite_repair
+    args.disable_example_grounded_sal = config.disable_example_grounded_sal
+    args.disable_acceptance_gate = config.disable_acceptance_gate
+    args.disable_property_feedback = config.disable_property_feedback
+    if config.enable_executable_contract_oracle is not None:
+        args.enable_executable_contract_oracle = config.enable_executable_contract_oracle
+    if config.best_of_n_candidates is not None:
+        args.best_of_n_candidates = config.best_of_n_candidates
+    if config.codegen_num_candidates is not None:
+        args.codegen_num_candidates = config.codegen_num_candidates
+    if config.repair_num_candidates is not None:
+        args.repair_num_candidates = config.repair_num_candidates
     if config.spec_max_iters is not None:
         args.spec_max_iters = config.spec_max_iters
     if config.repair_max_iters is not None:
@@ -156,6 +250,8 @@ def run_rq_suite(
     include_repair_ablations: bool = False,
     include_budget_ablations: bool = False,
     include_adaptive_ablations: bool = False,
+    include_neurips27_v2_ablations: bool = False,
+    suite_preset: str | None = None,
 ) -> list[dict[str, Any]]:
     adaptive_sal_threshold = float(
         getattr(base_args, "adaptive_ablation_threshold", 85.0) or 85.0
@@ -165,15 +261,43 @@ def run_rq_suite(
         include_repair_ablations=include_repair_ablations,
         include_budget_ablations=include_budget_ablations,
         include_adaptive_ablations=include_adaptive_ablations,
+        include_neurips27_v2_ablations=include_neurips27_v2_ablations,
+        suite_preset=suite_preset,
         adaptive_sal_threshold=adaptive_sal_threshold,
     )
     shared_llm = LLMAdapter(base_args)
     bootstrap_pipeline = DualLoopPipeline(base_args, llm=shared_llm)
     benchmark = bootstrap_pipeline._load_benchmark()
+    resume_enabled = not bool(getattr(base_args, "no_resume", False))
 
     run_results: list[dict[str, Any]] = []
     for config in plan:
         run_args = apply_run_config(base_args, config)
+        mirror_dir = Path(run_args.cwd_output_dir) if getattr(run_args, "cwd_output_dir", None) else None
+        if (
+            resume_enabled
+            and mirror_dir is not None
+            and (mirror_dir / "summary.json").exists()
+            and (mirror_dir / "traces.json").exists()
+        ):
+            cached_summary, cached_traces = load_run_artifacts(
+                mirror_dir / "summary.json",
+                mirror_dir / "traces.json",
+            )
+            if len(cached_traces) == len(benchmark):
+                print(
+                    f"[rq_suite] Resuming: skipping completed run `{config.run_name}` ({len(cached_traces)} problems)."
+                )
+                cached_summary["output_dir"] = str(mirror_dir)
+                run_results.append(
+                    {
+                        "config": asdict(config),
+                        "summary": cached_summary,
+                        "traces": cached_traces,
+                    }
+                )
+                continue
+
         pipeline = DualLoopPipeline(run_args, llm=shared_llm)
         summary = pipeline.run(benchmark=benchmark)
         traces = _load_traces_for_summary(summary)
@@ -184,6 +308,13 @@ def run_rq_suite(
                 "traces": traces,
             }
         )
+        if mirror_dir is not None:
+            partial_dir = mirror_dir.parent.parent
+            try:
+                write_rq_csv(build_rq_csv_rows(run_results), partial_dir / "rq_results.partial.csv")
+                write_suite_manifest(run_results, partial_dir / "run_manifest.partial.json")
+            except Exception:
+                pass
     return run_results
 
 
@@ -489,6 +620,15 @@ def _build_raw_row(run_result: dict[str, Any]) -> dict[str, Any]:
         "average_completion_chars": _round_metric(
             float(summary.get("average_completion_chars", 0.0))
         ),
+        "average_prompt_tokens": _round_metric(
+            float(summary.get("average_prompt_tokens", 0.0))
+        ),
+        "average_completion_tokens": _round_metric(
+            float(summary.get("average_completion_tokens", 0.0))
+        ),
+        "average_total_tokens": _round_metric(
+            float(summary.get("average_total_tokens", 0.0))
+        ),
         "average_elapsed_seconds": _round_metric(
             float(summary.get("average_elapsed_seconds", 0.0))
         ),
@@ -683,5 +823,13 @@ def _method_label(run_name: str) -> str:
         "full_threshold_70": "Full threshold=70",
         "full_threshold_90": "Full threshold=90",
         "full_adaptive_sal": "Full Adaptive SAL",
+        "best_of_11_public_verifier": "Best-of-11 (Public Verifier)",
+        "best_of_16_public_verifier": "Best-of-16 (Public Verifier)",
+        "best_of_24_token_matched": "Best-of-24 (Token-Matched Pool)",
+        "full_no_example_grounding": "Full v2 w/o Example Grounding",
+        "full_no_acceptance_gate": "Full v2 w/o Acceptance Gate",
+        "full_no_property_feedback": "Full v2 w/o Property Feedback",
+        "reopenable_contract_budget_matched": "Reopenable Contract (Budget-Matched)",
+        "full_v2_executable_oracle": "Full Dual-Loop v2 (Executable Oracle)",
     }
     return labels.get(run_name, run_name)
