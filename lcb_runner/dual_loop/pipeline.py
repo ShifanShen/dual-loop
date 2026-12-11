@@ -406,6 +406,11 @@ class LLMAdapter:
             )
 
         if style == LMStyle.DeepSeekCodeInstruct:
+            model_id_lower = (
+                f"{getattr(self.model, 'model_name', '')} {getattr(self.model, 'model_repr', '')}".lower()
+            )
+            if "v2" in model_id_lower:
+                return f"<｜begin▁of▁sentence｜>User: {prompt.rstrip()}\n\nAssistant:"
             return f"### Instruction:\n{prompt.rstrip()}\n\n### Response:\n"
 
         if style == LMStyle.DeepSeekR1:
@@ -931,6 +936,15 @@ class DualLoopPipeline:
         spec: StructuredSpec,
         trace: ProblemTrace,
     ) -> None:
+        if (problem.metadata or {}).get("func_name") == "__UNITTEST_HARNESS__":
+            trace.effectiveness["executable_contract_oracle"] = {
+                "enabled": False,
+                "reason": "unittest_harness_native_assertions",
+                "synthesized_assertion_count": 0,
+                "validated_assertion_count": 0,
+                "probe_count": 0,
+            }
+            return
         started_at = time.perf_counter()
         assertion_output, assertion_usage = self.llm.generate(
             build_executable_assertion_prompt(problem, spec),
@@ -3740,6 +3754,35 @@ class DualLoopPipeline:
                 == "all"
             ),
             "pass_at_1": metrics[0]["pass@1"],
+            "complete_suite_pass_at_1": (
+                sum(
+                    1
+                    for trace in traces
+                    if bool(
+                        (trace.effectiveness.get("final_evaluation") or {}).get(
+                            "feedback_passed", trace.passed
+                        )
+                    )
+                    and bool(trace.passed)
+                )
+                / len(traces)
+                if traces
+                else 0.0
+            ),
+            "public_feedback_pass_at_1": (
+                sum(
+                    1
+                    for trace in traces
+                    if bool(
+                        (trace.effectiveness.get("final_evaluation") or {}).get(
+                            "feedback_passed", trace.passed
+                        )
+                    )
+                )
+                / len(traces)
+                if traces
+                else 0.0
+            ),
             "average_repairs": average_repairs,
             "average_spec_score": average_spec_score,
             "average_initial_sas": self._average_numeric_field(

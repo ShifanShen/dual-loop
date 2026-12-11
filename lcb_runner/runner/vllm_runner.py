@@ -9,6 +9,7 @@ except ImportError as e:
     # print("Cannot import vllm")
     pass
 
+from lcb_runner.lm_styles import LMStyle
 from lcb_runner.runner.base_runner import BaseRunner
 
 
@@ -52,6 +53,17 @@ class VLLMRunner(BaseRunner):
             trust_remote_code=args.trust_remote_code,
             **llm_kwargs,
         )
+        raw_stops = list(getattr(self.args, "stop", None) or [])
+        if model.model_style in {
+            LMStyle.CodeQwenInstruct,
+            LMStyle.LLaMa3,
+            LMStyle.DeepSeekR1,
+            LMStyle.QwQ,
+        }:
+            effective_stops = [s for s in raw_stops if s and s != "###"]
+        else:
+            effective_stops = [s for s in raw_stops if s]
+
         self.sampling_params = SamplingParams(
             n=self.args.n,
             max_tokens=self.args.max_tokens,
@@ -59,10 +71,19 @@ class VLLMRunner(BaseRunner):
             top_p=self.args.top_p,
             frequency_penalty=0,
             presence_penalty=0,
-            stop=self.args.stop,
+            stop=effective_stops,
         )
         self.last_batch_token_stats: list[dict[str, int | str]] = []
         self.token_cache: dict[str, dict[str, int | str]] = {}
+        self._cache_dirty: bool = False
+        if self.args.use_cache and self.cache_path:
+            tok_cache_path = f"{self.cache_path}.tokens.json"
+            if os.path.exists(tok_cache_path):
+                try:
+                    with open(tok_cache_path, "r", encoding="utf-8") as f:
+                        self.token_cache = json.load(f)
+                except Exception:
+                    self.token_cache = {}
 
     def _run_single(self, prompt: str) -> list[str]:
         pass
@@ -95,12 +116,23 @@ class VLLMRunner(BaseRunner):
         }
 
     def save_cache(self):
-        if self.args.use_cache and self.cache_path and self.cache is not None:
+        if (
+            self.args.use_cache
+            and self.cache_path
+            and self.cache is not None
+            and self._cache_dirty
+        ):
             os.makedirs(os.path.dirname(self.cache_path) or ".", exist_ok=True)
             tmp_path = f"{self.cache_path}.tmp.{os.getpid()}"
             with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(self.cache, f, indent=2)
             os.replace(tmp_path, self.cache_path)
+            tok_path = f"{self.cache_path}.tokens.json"
+            tok_tmp = f"{tok_path}.tmp.{os.getpid()}"
+            with open(tok_tmp, "w", encoding="utf-8") as f:
+                json.dump(self.token_cache, f, indent=2)
+            os.replace(tok_tmp, tok_path)
+            self._cache_dirty = False
 
     def run_batch(self, prompts: list[str]) -> list[list[str]]:
         outputs = [None for _ in prompts]
@@ -140,6 +172,7 @@ class VLLMRunner(BaseRunner):
                     stats = self._extract_vllm_token_stats(vllm_output)
                     self.cache[cache_key] = texts
                     self.token_cache[cache_key] = stats
+                    self._cache_dirty = True
                     outputs[index] = texts
                     batch_stats[index] = stats
             else:

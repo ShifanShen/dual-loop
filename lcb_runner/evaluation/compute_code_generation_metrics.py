@@ -13,53 +13,119 @@ from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, as_completed
 
 
-import numpy as np
-from tqdm import tqdm
+try:
+    import numpy as np
+except ImportError:
+    import types as _types
+
+    np = _types.SimpleNamespace(ndarray=list, bool_=bool, all=all)
+
+try:
+    from tqdm import tqdm
+except ImportError:
+    class tqdm:  # type: ignore[no-redef]
+        def __init__(self, *args, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+        def update(self, *args, **kwargs):
+            return None
 
 from lcb_runner.evaluation.testing_util import run_test
 from lcb_runner.evaluation.pass_k_utils import compute_metrics_from_results
 
 
-def _temp_run(sample, generation, debug, result, metadata_list, timeout):
-    res, metadata = run_test(sample, test=generation, debug=debug, timeout=timeout)
-    result.append(res)
-    metadata_list.append(metadata)
+def _get_safe_mp_context():
+    if hasattr(multiprocessing, "get_context"):
+        if sys.platform.startswith("linux"):
+            for method in ("forkserver", "spawn"):
+                try:
+                    return multiprocessing.get_context(method)
+                except ValueError:
+                    continue
+        try:
+            return multiprocessing.get_context("spawn")
+        except ValueError:
+            pass
+    return multiprocessing
+
+
+def _temp_run_pipe(sample, generation, debug, send_conn, timeout):
+    try:
+        res, metadata = run_test(sample, test=generation, debug=debug, timeout=timeout)
+        send_conn.send((res, metadata))
+    except BaseException as exc:
+        try:
+            send_conn.send(
+                (
+                    [-4],
+                    {
+                        "error_code": -4,
+                        "error_message": "Verifier worker exception",
+                        "error": repr(exc),
+                    },
+                )
+            )
+        except Exception:
+            pass
+    finally:
+        try:
+            send_conn.close()
+        except Exception:
+            pass
 
 
 def check_correctness(sample, generation, timeout, debug=True):
     """Check correctness of code generation with a global timeout.
-    The global timeout is to catch some extreme/rare cases not handled by the timeouts
-    inside `run_test`"""
-
-    manager = multiprocessing.Manager()
-    result = manager.list()
-    metadata_list = manager.list()
-    p = multiprocessing.Process(
-        target=_temp_run,
-        args=(sample, generation, debug, result, metadata_list, timeout),
-    )
-    p.start()
-    p.join(
-        timeout=(timeout + 1) * len(json.loads(sample["input_output"])["inputs"]) + 5
-    )
-    if p.is_alive():
-        p.kill()
+    Uses forkserver/spawn + Pipe (no SyncManager leak or CUDA-thread fork deadlock)."""
     in_outs = json.loads(sample["input_output"])
     num_cases = len(in_outs.get("inputs", []))
-    if not result:
-        # consider that all tests failed
-        result = [[-1 for _ in range(num_cases)]]
-        crash_reason = "global timeout" if p.exitcode is None else f"subprocess_exit_{p.exitcode}"
-        metadata_list.append(
+    ctx = _get_safe_mp_context()
+    recv_conn, send_conn = ctx.Pipe(duplex=False)
+    p = ctx.Process(
+        target=_temp_run_pipe,
+        args=(sample, generation, debug, send_conn, timeout),
+    )
+    payload = None
+    try:
+        p.start()
+        send_conn.close()
+        p.join(timeout=(timeout + 1) * max(1, num_cases) + 5)
+        if p.is_alive():
+            p.kill()
+            p.join(timeout=1.0)
+        elif recv_conn.poll(0.05):
+            try:
+                payload = recv_conn.recv()
+            except EOFError:
+                payload = None
+        exitcode = p.exitcode
+    finally:
+        for handle in (recv_conn, send_conn):
+            try:
+                handle.close()
+            except Exception:
+                pass
+        try:
+            p.close()
+        except Exception:
+            pass
+
+    if payload is None:
+        crash_reason = "global timeout" if exitcode is None or exitcode == -9 else f"subprocess_exit_{exitcode}"
+        if debug:
+            print(crash_reason)
+        return (
+            [-1 for _ in range(num_cases)],
             {
                 "error_code": -5,
                 "error_message": "Verifier subprocess failed",
                 "error": crash_reason,
-            }
+            },
         )
-        if debug:
-            print(crash_reason)
-    return result[0], metadata_list[0]
+    return payload[0], payload[1]
 
 
 def evaluate_generations_by_problem(args):
@@ -141,7 +207,8 @@ def evaluate_generations(
 
     with tqdm(total=len(inputs)) as pbar:
         with ProcessPoolExecutor(
-            max_workers=1 if debug else num_process_evaluate
+            max_workers=1 if debug else num_process_evaluate,
+            mp_context=_get_safe_mp_context() if hasattr(multiprocessing, "get_context") else None,
         ) as executor:
             futures = {
                 executor.submit(evaluate_generations_by_problem, arg): index

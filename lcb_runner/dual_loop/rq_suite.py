@@ -498,6 +498,12 @@ def _build_raw_row(run_result: dict[str, Any]) -> dict[str, Any]:
         "contract_search_temperature": summary.get("contract_search_temperature"),
         "output_dir": summary.get("output_dir"),
         "pass_at_1": _round_metric(float(summary.get("pass_at_1", 0.0))),
+        "complete_suite_pass_at_1": _round_metric(
+            float(summary.get("complete_suite_pass_at_1", summary.get("pass_at_1", 0.0)))
+        ),
+        "public_feedback_pass_at_1": _round_metric(
+            float(summary.get("public_feedback_pass_at_1", 0.0))
+        ),
         "average_initial_sas": _round_metric(float(summary.get("average_initial_sas", 0.0))),
         "average_final_sas": _round_metric(float(summary.get("average_final_sas", 0.0))),
         "average_delta_sas": _round_metric(float(summary.get("average_delta_sas", 0.0))),

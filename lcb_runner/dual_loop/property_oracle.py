@@ -292,19 +292,36 @@ def parse_executable_assertions(
     return assertions
 
 
+def _get_oracle_mp_context():
+    import sys as _sys
+
+    if hasattr(multiprocessing, "get_context"):
+        if _sys.platform.startswith("linux"):
+            for method in ("forkserver", "spawn"):
+                try:
+                    return multiprocessing.get_context(method)
+                except ValueError:
+                    continue
+        try:
+            return multiprocessing.get_context("spawn")
+        except ValueError:
+            pass
+    return multiprocessing
+
+
 def _assertion_worker(
     code: str,
     fn_name: str,
     raw_input: str,
     actual_output: str,
-    result_queue: Any,
+    send_conn: Any,
 ) -> None:
     try:
         namespace: dict[str, Any] = {}
         exec(code, namespace)  # noqa: S102 - AST-validated inside isolated child process
         fn = namespace.get(fn_name)
         if not callable(fn):
-            result_queue.put(("abstain", "missing_callable"))
+            send_conn.send(("abstain", "missing_callable"))
             return
         verdict = fn(raw_input, actual_output)
         if isinstance(verdict, tuple) and len(verdict) >= 2:
@@ -314,16 +331,21 @@ def _assertion_worker(
             ok = verdict
             msg = "" if ok else f"{fn_name} returned False"
         else:
-            result_queue.put(("abstain", "invalid_return_type"))
+            send_conn.send(("abstain", "invalid_return_type"))
             return
         if ok:
-            result_queue.put(("pass", ""))
+            send_conn.send(("pass", ""))
         else:
-            result_queue.put(("violated", msg or f"violated post-condition {fn_name}"))
+            send_conn.send(("violated", msg or f"violated post-condition {fn_name}"))
     except AssertionError as exc:
-        result_queue.put(("violated", str(exc) or f"assertion failed in {fn_name}"))
+        send_conn.send(("violated", str(exc) or f"assertion failed in {fn_name}"))
     except Exception as exc:
-        result_queue.put(("abstain", f"exception:{type(exc).__name__}"))
+        send_conn.send(("abstain", f"exception:{type(exc).__name__}"))
+    finally:
+        try:
+            send_conn.close()
+        except Exception:
+            pass
 
 
 def run_executable_assertion(
@@ -336,21 +358,35 @@ def run_executable_assertion(
     safe, reason = is_safe_python_snippet(assertion.code)
     if not safe:
         return "abstain", reason
-    ctx = multiprocessing.get_context("spawn") if hasattr(multiprocessing, "get_context") else multiprocessing
-    queue = ctx.Queue()
+    ctx = _get_oracle_mp_context()
+    recv_conn, send_conn = ctx.Pipe(duplex=False)
     proc = ctx.Process(
         target=_assertion_worker,
-        args=(assertion.code, assertion.name, raw_input, actual_output, queue),
+        args=(assertion.code, assertion.name, raw_input, actual_output, send_conn),
     )
-    proc.start()
-    proc.join(timeout=timeout_sec)
-    if proc.is_alive():
-        proc.kill()
-        proc.join(timeout=0.5)
-        return "abstain", "assertion_timeout"
-    if queue.empty():
+    try:
+        proc.start()
+        send_conn.close()
+        proc.join(timeout=timeout_sec)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=0.5)
+            return "abstain", "assertion_timeout"
+        if recv_conn.poll(0.05):
+            return recv_conn.recv()
         return "abstain", f"worker_exit_{proc.exitcode}"
-    return queue.get_nowait()
+    except Exception as exc:
+        return "abstain", f"ipc_error:{type(exc).__name__}"
+    finally:
+        for handle in (recv_conn, send_conn):
+            try:
+                handle.close()
+            except Exception:
+                pass
+        try:
+            proc.close()
+        except Exception:
+            pass
 
 
 def validate_assertions_on_public_tests(
@@ -441,24 +477,29 @@ def evaluate_executable_assertions(
 # ---------------------------------------------------------------------------
 
 
-def _scale_generator_worker(code: str, max_chars: int, result_queue: Any) -> None:
+def _scale_generator_worker(code: str, max_chars: int, send_conn: Any) -> None:
     try:
         namespace: dict[str, Any] = {}
         exec(code, namespace)  # noqa: S102 - AST-validated inside isolated child process
         fn = namespace.get("build_scale_input")
         if not callable(fn):
-            result_queue.put(("", "missing_build_scale_input"))
+            send_conn.send(("", "missing_build_scale_input"))
             return
         generated = fn()
         if not isinstance(generated, str) or not generated.strip():
-            result_queue.put(("", "empty_scale_input"))
+            send_conn.send(("", "empty_scale_input"))
             return
         if len(generated) > max_chars:
-            result_queue.put(("", "oversized_scale_input"))
+            send_conn.send(("", "oversized_scale_input"))
             return
-        result_queue.put((generated.rstrip("\n"), "ok"))
+        send_conn.send((generated.rstrip("\n"), "ok"))
     except Exception as exc:
-        result_queue.put(("", f"exception:{type(exc).__name__}"))
+        send_conn.send(("", f"exception:{type(exc).__name__}"))
+    finally:
+        try:
+            send_conn.close()
+        except Exception:
+            pass
 
 
 def materialize_scale_generator(
@@ -473,21 +514,35 @@ def materialize_scale_generator(
     safe, reason = is_safe_python_snippet(cleaned)
     if not safe:
         return "", reason
-    ctx = multiprocessing.get_context("spawn") if hasattr(multiprocessing, "get_context") else multiprocessing
-    queue = ctx.Queue()
+    ctx = _get_oracle_mp_context()
+    recv_conn, send_conn = ctx.Pipe(duplex=False)
     proc = ctx.Process(
         target=_scale_generator_worker,
-        args=(cleaned, max_chars, queue),
+        args=(cleaned, max_chars, send_conn),
     )
-    proc.start()
-    proc.join(timeout=timeout_sec)
-    if proc.is_alive():
-        proc.kill()
-        proc.join(timeout=0.5)
-        return "", "generator_timeout"
-    if queue.empty():
+    try:
+        proc.start()
+        send_conn.close()
+        proc.join(timeout=timeout_sec)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=0.5)
+            return "", "generator_timeout"
+        if recv_conn.poll(0.05):
+            return recv_conn.recv()
         return "", f"worker_exit_{proc.exitcode}"
-    return queue.get_nowait()
+    except Exception as exc:
+        return "", f"ipc_error:{type(exc).__name__}"
+    finally:
+        for handle in (recv_conn, send_conn):
+            try:
+                handle.close()
+            except Exception:
+                pass
+        try:
+            proc.close()
+        except Exception:
+            pass
 
 
 def _extract_json_dict(raw_output: str) -> dict[str, Any]:

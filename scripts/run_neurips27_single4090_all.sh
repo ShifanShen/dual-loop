@@ -32,15 +32,32 @@ UV_BIN="${UV_BIN:-$(type -P uv || echo uv)}"
 NUM_EVAL_WORKERS="${NUM_EVAL_WORKERS:-8}"
 SMOKE_TEST="${SMOKE_TEST:-0}"
 AUTO_DOWNLOAD_MODELS="${AUTO_DOWNLOAD_MODELS:-0}"
+MODEL_DOWNLOAD_SOURCE="${MODEL_DOWNLOAD_SOURCE:-huggingface}"
 SKIP_MISSING_OPTIONAL_MODELS="${SKIP_MISSING_OPTIONAL_MODELS:-1}"
 
-# Primary & optional model paths (override any via env vars if named differently)
-QWEN_7B_PATH="${QWEN_7B_PATH:-$MODELS_DIR/Qwen2.5-Coder-7B-Instruct}"
-LLAMA_8B_PATH="${LLAMA_8B_PATH:-$MODELS_DIR/Llama-3.1-8B-Instruct}"
-DEEPSEEK_LITE_PATH="${DEEPSEEK_LITE_PATH:-$MODELS_DIR/DeepSeek-Coder-V2-Lite-Instruct}"
-QWEN_32B_AWQ_PATH="${QWEN_32B_AWQ_PATH:-$MODELS_DIR/Qwen2.5-Coder-32B-Instruct-AWQ}"
-R1_14B_AWQ_PATH="${R1_14B_AWQ_PATH:-$MODELS_DIR/DeepSeek-R1-Distill-Qwen-14B-AWQ}"
-LCB_V6_DATASET_PATH="${LCB_V6_DATASET_PATH:-${DATASET_PATH:-}}"
+first_existing_dir() {
+  for cand in "$@"; do
+    if [[ -n "$cand" && -d "$cand" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  echo "$1"
+}
+
+# Primary & optional model paths (auto-probes common folder names on server)
+QWEN_7B_PATH="${QWEN_7B_PATH:-$(first_existing_dir "$MODELS_DIR/Qwen2.5-Coder-7B-Instruct" "$MODELS_DIR/Qwen_Qwen2.5-Coder-7B-Instruct")}"
+LLAMA_8B_PATH="${LLAMA_8B_PATH:-$(first_existing_dir "$MODELS_DIR/Llama-3.1-8B-Instruct" "$MODELS_DIR/Meta-Llama-3.1-8B-Instruct")}"
+DEEPSEEK_LITE_PATH="${DEEPSEEK_LITE_PATH:-$(first_existing_dir "$MODELS_DIR/DeepSeek-Coder-V2-Lite-Instruct" "$MODELS_DIR/deepseek-coder-6.7b-instruct")}"
+QWEN_32B_AWQ_PATH="${QWEN_32B_AWQ_PATH:-$(first_existing_dir "$MODELS_DIR/Qwen2.5-Coder-32B-Instruct-AWQ")}"
+R1_14B_AWQ_PATH="${R1_14B_AWQ_PATH:-$(first_existing_dir "$MODELS_DIR/DeepSeek-R1-Distill-Qwen-14B-AWQ" "$MODELS_DIR/deepseek-r1-distill-qwen-14b-awq")}"
+
+DEFAULT_LCB_DISK="$HOME/datasets/livecodebench/code_generation_lite_release_v6"
+if [[ -z "${LCB_V6_DATASET_PATH:-}" && -z "${DATASET_PATH:-}" && -d "$DEFAULT_LCB_DISK" ]]; then
+  LCB_V6_DATASET_PATH="$DEFAULT_LCB_DISK"
+else
+  LCB_V6_DATASET_PATH="${LCB_V6_DATASET_PATH:-${DATASET_PATH:-}}"
+fi
 
 # Stage toggles (set any to 0 to skip)
 RUN_STAGE1_LCB_FULL="${RUN_STAGE1_LCB_FULL:-1}"
@@ -74,6 +91,7 @@ mkdir -p "$MASTER_DIR/logs" "$MASTER_DIR/stages" "$MASTER_DIR/subsets" "$DATASET
 export CUDA_VISIBLE_DEVICES="$GPU_ID"
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 export TOKENIZERS_PARALLELISM="false"
+export PYTHONUNBUFFERED="1"
 
 log() {
   printf "[%s] %s\n" "$(date '+%Y-%m-%d %H:%M:%S')" "$*"
@@ -89,9 +107,11 @@ resolve_or_prepare_model() {
     return 0
   fi
   if [[ "$AUTO_DOWNLOAD_MODELS" == "1" ]]; then
-    log "Downloading $hf_repo -> $local_path ..."
+    log "Downloading $hf_repo -> $local_path (source=$MODEL_DOWNLOAD_SOURCE) ..." >&2
     "$UV_BIN" run python -m lcb_runner.dual_loop.model_download \
-      --repo_id "$hf_repo" --local_dir "$local_path" >&2
+      --source "$MODEL_DOWNLOAD_SOURCE" \
+      --model_id "$hf_repo" \
+      --output_dir "$local_path" >&2
     echo "$local_path"
     return 0
   fi
@@ -167,11 +187,15 @@ if [[ ! -f "$HARD_200_JSON" ]]; then
     "${LCB_DATASET_ARGS[@]}"
 fi
 
-STRAT_QIDS="$("$UV_BIN" run python -c "import json; print(json.load(open('$STRAT_300_JSON'))['question_ids_csv'])")"
-HARD_QIDS="$("$UV_BIN" run python -c "import json; print(json.load(open('$HARD_200_JSON'))['question_ids_csv'])")"
+STRAT_QIDS="$("$UV_BIN" run python -c "import json; print(json.load(open('$STRAT_300_JSON'))['question_ids_csv'])" | tail -n 1)"
+HARD_QIDS="$("$UV_BIN" run python -c "import json; print(json.load(open('$HARD_200_JSON'))['question_ids_csv'])" | tail -n 1)"
 
 HE_DIR="$DATASETS_DIR/humaneval_plus_lcb"
-MBPP_DIR="$DATASETS_DIR/mbpp_plus_lcb"
+if [[ -d "$HOME/datasets/mbpp_plus_lcb_compatible" && -f "$HOME/datasets/mbpp_plus_lcb_compatible/dataset_dict.json" ]]; then
+  MBPP_DIR="$HOME/datasets/mbpp_plus_lcb_compatible"
+else
+  MBPP_DIR="$DATASETS_DIR/mbpp_plus_lcb"
+fi
 BCB_HARD_DIR="$DATASETS_DIR/bigcodebench_hard_lcb"
 
 if [[ "$RUN_STAGE2_SECONDARY_BENCHMARKS" == "1" || "$RUN_STAGE3_CROSS_FAMILY" == "1" || "$RUN_STAGE4_SCALE_AND_REASONING" == "1" ]]; then

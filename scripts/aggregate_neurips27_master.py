@@ -35,7 +35,10 @@ def main() -> None:
                             "model": row.get("model", ""),
                             "benchmark": row.get("release_version", ""),
                             "num_problems": row.get("num_problems", ""),
-                            "pass_at_1": row.get("pass_at_1", ""),
+                            "complete_suite_pass_at_1": row.get(
+                                "complete_suite_pass_at_1", row.get("pass_at_1", "")
+                            ),
+                            "private_pass_at_1": row.get("pass_at_1", ""),
                             "average_llm_calls": row.get("average_llm_calls", ""),
                             "average_total_tokens": row.get("average_total_tokens", ""),
                             "average_elapsed_seconds": row.get("average_elapsed_seconds", ""),
@@ -67,13 +70,13 @@ def main() -> None:
         "",
         "## 1. Completed Stage Runs",
         "",
-        "| Stage | Run | Model | Benchmark | N | Final Pass | Avg Calls | Avg Tokens | Avg Sec/Prob |",
-        "|---|---|---|---|---:|---:|---:|---:|---:|",
+        "| Stage | Run | Model | Benchmark | N | Final Pass (Pub+Priv) | Priv Pass | Avg Calls | Avg Tokens | Avg Sec/Prob |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|---:|",
     ]
     for r in all_rows:
         md_lines.append(
             f"| `{r['stage']}` | `{r['run_name']}` | `{r['model']}` | `{r['benchmark']}` | "
-            f"{r['num_problems']} | **{r['pass_at_1']}** | {r['average_llm_calls']} | "
+            f"{r['num_problems']} | **{r['complete_suite_pass_at_1']}** | {r['private_pass_at_1']} | {r['average_llm_calls']} | "
             f"{r['average_total_tokens']} | {r['average_elapsed_seconds']} |"
         )
 

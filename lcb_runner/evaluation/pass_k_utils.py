@@ -1,4 +1,9 @@
-import numpy as np
+import math
+
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
 
 
 def estimate_pass_at_k(num_samples, num_correct, k):

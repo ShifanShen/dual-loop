@@ -2331,6 +2331,59 @@ def check_overly_strict_false_positive(raw_input: str, actual_output: str):
         self.assertEqual(rows[1]["average_total_tokens"], 220.0)
         self.assertEqual(rows[2]["average_total_tokens"], 330.0)
 
+    def test_pipe_check_correctness_and_bigcodebench_tempdir_teardown(self):
+        from lcb_runner.evaluation.compute_code_generation_metrics import check_correctness
+
+        # 1. Standard I/O end-to-end subprocess check_correctness via Pipe
+        stdio_sample = {
+            "input_output": json.dumps(
+                {
+                    "inputs": ["2 5\n"],
+                    "outputs": ["7\n"],
+                    "fn_name": None,
+                }
+            )
+        }
+        res_ok, _ = check_correctness(
+            stdio_sample,
+            "a, b = map(int, input().split())\nprint(a + b)\n",
+            timeout=3,
+            debug=False,
+        )
+        self.assertEqual(res_ok, [True])
+
+        # 2. BigCodeBench unittest using os.getcwd() + tempfile + shutil.rmtree() in tearDown
+        bcb_harness = """import os, shutil, tempfile, unittest
+class TestCases(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+    def tearDown(self):
+        shutil.rmtree(self.d)
+    def test_file_write(self):
+        cwd = os.getcwd()
+        self.assertTrue(len(cwd) > 0)
+        p = os.path.join(self.d, "out.txt")
+        task_func(p, "hello")
+        with open(p) as f:
+            self.assertEqual(f.read(), "hello")
+"""
+        bcb_sample = {
+            "input_output": json.dumps(
+                {
+                    "inputs": [bcb_harness],
+                    "outputs": ["OK"],
+                    "fn_name": "__UNITTEST_HARNESS__",
+                }
+            )
+        }
+        bcb_res, _ = check_correctness(
+            bcb_sample,
+            "def task_func(path, text):\n    with open(path, 'w') as f:\n        f.write(text)\n",
+            timeout=4,
+            debug=False,
+        )
+        self.assertEqual(bcb_res, [True])
+
 
 if __name__ == "__main__":
     unittest.main()
