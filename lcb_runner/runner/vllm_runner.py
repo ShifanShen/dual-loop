@@ -1,3 +1,4 @@
+import json
 import os
 
 os.environ.setdefault("VLLM_USE_V1", "0")
@@ -144,10 +145,11 @@ class VLLMRunner(BaseRunner):
         curr_temp = float(getattr(self.sampling_params, "temperature", 0.0) or 0.0)
         cache_eligible = bool(self.args.use_cache and self.cache is not None and curr_temp <= 1e-8)
 
+        expected_n = int(getattr(self.sampling_params, "n", self.args.n))
         for prompt_index, prompt in enumerate(prompts):
             cache_key = prompt if isinstance(prompt, str) else json.dumps(prompt, ensure_ascii=True)
             if cache_eligible and cache_key in self.cache:
-                if len(self.cache[cache_key]) == self.args.n:
+                if len(self.cache[cache_key]) == expected_n:
                     outputs[prompt_index] = self.cache[cache_key]
                     batch_stats[prompt_index] = self.token_cache.get(
                         cache_key,

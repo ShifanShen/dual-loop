@@ -2384,6 +2384,87 @@ class TestCases(unittest.TestCase):
         )
         self.assertEqual(bcb_res, [True])
 
+    def test_vllm_runner_save_cache_and_token_cache_roundtrip(self):
+        import importlib
+        import sys
+        from types import ModuleType, SimpleNamespace
+
+        # Stub lcb_runner.runner.base_runner if optional third-party deps (e.g. attrs) are absent locally
+        injected = {}
+        try:
+            from lcb_runner.runner.vllm_runner import VLLMRunner
+        except ModuleNotFoundError:
+            fake_base = ModuleType("lcb_runner.runner.base_runner")
+
+            class _DummyBaseRunner:
+                pass
+
+            fake_base.BaseRunner = _DummyBaseRunner
+            injected["lcb_runner.runner.base_runner"] = sys.modules.get("lcb_runner.runner.base_runner")
+            sys.modules["lcb_runner.runner.base_runner"] = fake_base
+            sys.modules.pop("lcb_runner.runner.vllm_runner", None)
+            VLLMRunner = importlib.import_module("lcb_runner.runner.vllm_runner").VLLMRunner
+
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                cache_path = os.path.join(tmpdir, "cache", "vllm_cache.json")
+                runner = VLLMRunner.__new__(VLLMRunner)
+                runner.args = SimpleNamespace(use_cache=True, n=1)
+                runner.cache_path = cache_path
+                runner.cache = {}
+                runner.token_cache = {}
+                runner._cache_dirty = False
+                runner.last_batch_token_stats = []
+                runner.sampling_params = SimpleNamespace(n=1, temperature=0.0)
+
+                class FakeLLM:
+                    def __init__(self):
+                        self.calls = 0
+
+                    def generate(self, prompts, sampling_params):
+                        self.calls += 1
+                        outs = []
+                        for p in prompts:
+                            outs.append(
+                                SimpleNamespace(
+                                    prompt_token_ids=[1, 2, 3, 4],
+                                    outputs=[SimpleNamespace(text=f"ans:{p}", token_ids=[10, 11, 12])],
+                                )
+                            )
+                        return outs
+
+                runner.llm = FakeLLM()
+                out1 = runner.run_batch(["hello"])
+                self.assertEqual(out1, [["ans:hello"]])
+                self.assertEqual(runner.llm.calls, 1)
+                self.assertEqual(runner.last_batch_token_stats[0]["prompt_tokens"], 4)
+                self.assertEqual(runner.last_batch_token_stats[0]["completion_tokens"], 3)
+
+                # save_cache writes both main cache and .tokens.json atomically
+                runner.save_cache()
+                self.assertTrue(os.path.exists(cache_path))
+                self.assertTrue(os.path.exists(f"{cache_path}.tokens.json"))
+                self.assertFalse(runner._cache_dirty)
+
+                # Second deterministic call hits cache without invoking llm.generate
+                out2 = runner.run_batch(["hello"])
+                self.assertEqual(out2, [["ans:hello"]])
+                self.assertEqual(runner.llm.calls, 1)
+                self.assertEqual(runner.last_batch_token_stats[0]["total_tokens"], 7)
+
+                # Stochastic call (temperature > 0) bypasses cache
+                runner.sampling_params.temperature = 0.6
+                out3 = runner.run_batch(["hello"])
+                self.assertEqual(out3, [["ans:hello"]])
+                self.assertEqual(runner.llm.calls, 2)
+        finally:
+            for mod_name, prev in injected.items():
+                if prev is None:
+                    sys.modules.pop(mod_name, None)
+                else:
+                    sys.modules[mod_name] = prev
+                sys.modules.pop("lcb_runner.runner.vllm_runner", None)
+
 
 if __name__ == "__main__":
     unittest.main()
