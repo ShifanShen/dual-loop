@@ -124,10 +124,13 @@ def _safe_json_dumps(
     max_case_json_chars: int,
     max_int_digits: int,
 ) -> str | None:
-    jsonable = _jsonable(value)
-    if _contains_oversized_int(jsonable, max_int_digits=max_int_digits):
+    try:
+        jsonable = _jsonable(value)
+        if _contains_oversized_int(jsonable, max_int_digits=max_int_digits):
+            return None
+        encoded = json.dumps(jsonable)
+    except (TypeError, ValueError):
         return None
-    encoded = json.dumps(jsonable)
     if len(encoded) > max_case_json_chars:
         return None
     return encoded
@@ -150,7 +153,7 @@ def _task_tests(task: dict[str, Any]) -> list[str]:
     return tests
 
 
-def _exec_namespace(task: dict[str, Any]) -> dict[str, Any]:
+def _exec_namespace(task: dict[str, Any], entry_point: str | None = None) -> dict[str, Any]:
     from lcb_runner.evaluation.testing_util import import_string
 
     namespace: dict[str, Any] = {}
@@ -160,8 +163,86 @@ def _exec_namespace(task: dict[str, Any]) -> dict[str, Any]:
         setup_code = "\n".join(str(item) for item in setup_code)
     if setup_code:
         exec(str(setup_code), namespace)
-    exec(_task_solution_code(task), namespace)
+    sol_code = _task_solution_code(task)
+    try:
+        exec(sol_code, namespace)
+    except Exception:
+        prompt = str(task.get("prompt") or "")
+        exec(prompt + "\n" + sol_code, namespace)
+    if entry_point and entry_point not in namespace and task.get("prompt"):
+        exec(str(task.get("prompt")) + "\n" + sol_code, namespace)
     return namespace
+
+
+def _case_to_args(case: Any, num_params: int) -> tuple[Any, ...]:
+    if isinstance(case, tuple):
+        return case
+    if isinstance(case, list):
+        if num_params == 1:
+            if len(case) == 1:
+                return (case[0],)
+            return (case,)
+        return tuple(case)
+    return (case,)
+
+
+def _make_tests_from_evalplus_cases(
+    cases: list[Any],
+    *,
+    entry_point: str,
+    namespace: dict[str, Any],
+    max_tests: int,
+    max_case_json_chars: int,
+    max_int_digits: int,
+) -> list[dict[str, str]]:
+    import inspect
+
+    if entry_point not in namespace:
+        raise KeyError(f"Entry point {entry_point!r} not found in solution namespace.")
+    fn = namespace[entry_point]
+    try:
+        num_params = len(list(inspect.signature(fn).parameters))
+    except Exception:
+        num_params = 1
+
+    tests: list[dict[str, str]] = []
+    for case in cases:
+        if len(tests) >= max_tests:
+            break
+        args = _case_to_args(case, num_params)
+        input_lines: list[str] = []
+        skip_case = False
+        for arg in args:
+            encoded_arg = _safe_json_dumps(
+                arg,
+                max_case_json_chars=max_case_json_chars,
+                max_int_digits=max_int_digits,
+            )
+            if encoded_arg is None:
+                skip_case = True
+                break
+            input_lines.append(encoded_arg)
+        if skip_case:
+            continue
+        try:
+            output = fn(*copy.deepcopy(args))
+        except Exception:
+            continue
+        encoded_output = _safe_json_dumps(
+            output,
+            max_case_json_chars=max_case_json_chars,
+            max_int_digits=max_int_digits,
+        )
+        if encoded_output is None:
+            continue
+        tests.append(
+            {
+                "input": "\n".join(input_lines),
+                "output": encoded_output,
+                "testtype": "functional",
+            }
+        )
+    return tests
 
 
 def _find_candidate_calls(node: ast.AST) -> list[ast.Call]:
@@ -281,31 +362,58 @@ def _starter_stub(entry_point: str, namespace: dict[str, Any]) -> str:
 
 
 def _task_to_lcb_row(task_id: str, task: dict[str, Any], args: argparse.Namespace) -> dict[str, Any]:
-    raw_tests = _task_tests(task)
-    if not raw_tests:
-        raise ValueError(f"Task {task_id} has no MBPP+ tests.")
-    namespace = _exec_namespace(task)
-    entry_point = _entry_point_from_code_or_tests(task, raw_tests)
-    public_exprs = raw_tests[: args.max_public_tests]
-    private_exprs = raw_tests[args.max_public_tests :]
-    public_tests = _make_tests(
-        task,
-        public_exprs,
-        entry_point=entry_point,
-        namespace=namespace,
-        max_tests=args.max_public_tests,
-        max_case_json_chars=args.max_case_json_chars,
-        max_int_digits=args.max_int_digits,
-    )
-    private_tests = _make_tests(
-        task,
-        private_exprs,
-        entry_point=entry_point,
-        namespace=namespace,
-        max_tests=args.max_private_tests,
-        max_case_json_chars=args.max_case_json_chars,
-        max_int_digits=args.max_int_digits,
-    )
+    base_cases = list(task.get("base_input") or task.get("base_inputs") or [])
+    plus_cases = list(task.get("plus_input") or task.get("plus_inputs") or [])
+    if base_cases or plus_cases:
+        entry_point = str(task.get("entry_point") or "")
+        if not entry_point:
+            entry_point = _entry_point_from_code_or_tests(task, [])
+        namespace = _exec_namespace(task, entry_point=entry_point)
+        public_tests = _make_tests_from_evalplus_cases(
+            base_cases,
+            entry_point=entry_point,
+            namespace=namespace,
+            max_tests=args.max_public_tests,
+            max_case_json_chars=args.max_case_json_chars,
+            max_int_digits=args.max_int_digits,
+        )
+        private_tests = _make_tests_from_evalplus_cases(
+            base_cases[args.max_public_tests :] + plus_cases,
+            entry_point=entry_point,
+            namespace=namespace,
+            max_tests=args.max_private_tests,
+            max_case_json_chars=args.max_case_json_chars,
+            max_int_digits=args.max_int_digits,
+        )
+        num_raw_tests = len(base_cases) + len(plus_cases)
+    else:
+        raw_tests = _task_tests(task)
+        if not raw_tests:
+            raise ValueError(f"Task {task_id} has no MBPP+ tests.")
+        entry_point = str(task.get("entry_point") or "") or _entry_point_from_code_or_tests(task, raw_tests)
+        namespace = _exec_namespace(task, entry_point=entry_point)
+        public_exprs = raw_tests[: args.max_public_tests]
+        private_exprs = raw_tests[args.max_public_tests :]
+        public_tests = _make_tests(
+            task,
+            public_exprs,
+            entry_point=entry_point,
+            namespace=namespace,
+            max_tests=args.max_public_tests,
+            max_case_json_chars=args.max_case_json_chars,
+            max_int_digits=args.max_int_digits,
+        )
+        private_tests = _make_tests(
+            task,
+            private_exprs,
+            entry_point=entry_point,
+            namespace=namespace,
+            max_tests=args.max_private_tests,
+            max_case_json_chars=args.max_case_json_chars,
+            max_int_digits=args.max_int_digits,
+        )
+        num_raw_tests = len(raw_tests)
+
     if not private_tests:
         private_tests = public_tests
     if not public_tests and not private_tests:
@@ -334,7 +442,7 @@ def _task_to_lcb_row(task_id: str, task: dict[str, Any], args: argparse.Namespac
                 "func_name": entry_point,
                 "source": "mbpp_plus",
                 "original_task_id": task_id,
-                "num_raw_tests": len(raw_tests),
+                "num_raw_tests": num_raw_tests,
                 "retained_public_tests": len(public_tests),
                 "retained_private_tests": len(private_tests),
                 "max_case_json_chars": args.max_case_json_chars,
@@ -365,6 +473,12 @@ def main() -> None:
             task_key = str(task_id)
             skipped_tasks.append(task_key)
             skipped_reasons[task_key] = f"{type(exc).__name__}: {exc}"
+
+    if not rows:
+        sample_reasons = dict(list(skipped_reasons.items())[:5])
+        raise RuntimeError(
+            f"Prepared 0 MBPP+ rows out of {len(tasks)} tasks! Sample skip reasons: {sample_reasons}"
+        )
 
     dataset = DatasetDict({"test": Dataset.from_list(rows)})
     output_dir.parent.mkdir(parents=True, exist_ok=True)

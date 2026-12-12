@@ -2506,6 +2506,70 @@ class TestCases(unittest.TestCase):
             else:
                 sys.modules["lcb_runner.benchmarks.code_generation"] = prev_cg
 
+    def test_prepare_mbpp_plus_supports_evalplus_and_legacy_schemas(self):
+        import importlib.util
+        import sys
+        from types import ModuleType, SimpleNamespace
+
+        prev_datasets = sys.modules.get("datasets")
+        replaced_datasets = prev_datasets is None or not hasattr(prev_datasets, "Dataset")
+        if replaced_datasets:
+            fake_datasets = ModuleType("datasets")
+            fake_datasets.Dataset = object
+            fake_datasets.DatasetDict = dict
+            sys.modules["datasets"] = fake_datasets
+
+        spec = importlib.util.spec_from_file_location(
+            "prepare_mbpp_plus_dataset_mod",
+            os.path.join(os.path.dirname(__file__), "..", "scripts", "prepare_mbpp_plus_dataset.py"),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(mod)
+            args = SimpleNamespace(
+                max_public_tests=2,
+                max_private_tests=8,
+                max_case_json_chars=20000,
+                max_int_digits=10000,
+            )
+
+            # 1. EvalPlus get_mbpp_plus() schema (base_input / plus_input / entry_point)
+            evalplus_task = {
+                "task_id": "Mbpp/2",
+                "prompt": '"""\nWrite a function to find shared elements.\nassert similar_elements((3, 4), (4, 5)) == [4]\n"""',
+                "entry_point": "similar_elements",
+                "canonical_solution": "def similar_elements(a, b):\n    return sorted(set(a) & set(b))\n",
+                "base_input": [[[3, 4], [4, 5]], [[1, 2], [2, 3]], [[7], [7, 8]]],
+                "plus_input": [[[9, 10], [10, 11]]],
+            }
+            row_ep = mod._task_to_lcb_row("Mbpp/2", evalplus_task, args)
+            pub_ep = json.loads(row_ep["public_test_cases"])
+            priv_ep = json.loads(row_ep["private_test_cases"])
+            self.assertEqual(len(pub_ep), 2)
+            self.assertEqual(len(priv_ep), 2)
+            self.assertEqual(pub_ep[0]["output"], "[4]")
+
+            # 2. Legacy raw MBPP schema (test_list / code)
+            legacy_task = {
+                "task_id": "10",
+                "text": "Return sum of two numbers.",
+                "code": "def add_two(a, b):\n    return a + b\n",
+                "test_list": ["assert add_two(1, 2) == 3", "assert add_two(4, 5) == 9"],
+                "challenge_test_list": ["assert add_two(10, 20) == 30"],
+            }
+            row_leg = mod._task_to_lcb_row("10", legacy_task, args)
+            pub_leg = json.loads(row_leg["public_test_cases"])
+            priv_leg = json.loads(row_leg["private_test_cases"])
+            self.assertEqual(len(pub_leg), 2)
+            self.assertEqual(len(priv_leg), 1)
+            self.assertEqual(pub_leg[0]["output"], "3")
+        finally:
+            if replaced_datasets:
+                if prev_datasets is None:
+                    sys.modules.pop("datasets", None)
+                else:
+                    sys.modules["datasets"] = prev_datasets
+
 
 if __name__ == "__main__":
     unittest.main()

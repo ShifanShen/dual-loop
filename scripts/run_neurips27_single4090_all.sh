@@ -199,17 +199,17 @@ fi
 BCB_HARD_DIR="$DATASETS_DIR/bigcodebench_hard_lcb"
 
 if [[ "$RUN_STAGE2_SECONDARY_BENCHMARKS" == "1" || "$RUN_STAGE3_CROSS_FAMILY" == "1" || "$RUN_STAGE4_SCALE_AND_REASONING" == "1" ]]; then
-  if [[ ! -f "$HE_DIR/dataset_dict.json" ]]; then
+  if [[ ! -f "$HE_DIR/dataset_dict.json" || ! -s "$HE_DIR/test/data-00000-of-00001.arrow" ]]; then
     log "Preparing HumanEval+ dataset -> $HE_DIR"
-    "$UV_BIN" run python scripts/prepare_humaneval_plus_dataset.py --output_dir "$HE_DIR" || log "WARN: HumanEval+ preparation skipped (install evalplus if needed)."
+    "$UV_BIN" run python scripts/prepare_humaneval_plus_dataset.py --output_dir "$HE_DIR" --force || log "WARN: HumanEval+ preparation skipped (install evalplus if needed)."
   fi
-  if [[ ! -f "$MBPP_DIR/dataset_dict.json" ]]; then
+  if [[ ! -f "$MBPP_DIR/dataset_dict.json" || ! -s "$MBPP_DIR/test/data-00000-of-00001.arrow" ]]; then
     log "Preparing MBPP+ dataset -> $MBPP_DIR"
-    "$UV_BIN" run python scripts/prepare_mbpp_plus_dataset.py --output_dir "$MBPP_DIR" || log "WARN: MBPP+ preparation skipped (install evalplus if needed)."
+    "$UV_BIN" run python scripts/prepare_mbpp_plus_dataset.py --output_dir "$MBPP_DIR" --force || log "WARN: MBPP+ preparation skipped (install evalplus if needed)."
   fi
-  if [[ ! -f "$BCB_HARD_DIR/dataset_dict.json" ]]; then
+  if [[ ! -f "$BCB_HARD_DIR/dataset_dict.json" || ! -s "$BCB_HARD_DIR/test/data-00000-of-00001.arrow" ]]; then
     log "Preparing BigCodeBench-Hard dataset -> $BCB_HARD_DIR"
-    "$UV_BIN" run python scripts/prepare_bigcodebench_dataset.py --subset hard --output_dir "$BCB_HARD_DIR" || log "WARN: BigCodeBench-Hard preparation skipped."
+    "$UV_BIN" run python scripts/prepare_bigcodebench_dataset.py --subset hard --output_dir "$BCB_HARD_DIR" --force || log "WARN: BigCodeBench-Hard preparation skipped."
   fi
 fi
 
