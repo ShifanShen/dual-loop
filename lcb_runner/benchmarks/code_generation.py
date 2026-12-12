@@ -1,3 +1,4 @@
+import glob
 import json
 import zlib
 import pickle
@@ -130,6 +131,46 @@ class CodeGenerationProblem:
         )
 
 
+def _load_local_hf_dataset(dataset_path: str, release_version: str | None = None):
+    """Load a local HuggingFace dataset directory robustly across datasets versions."""
+    try:
+        dataset = load_from_disk(dataset_path)
+        if hasattr(dataset, "keys") and "test" in dataset:
+            return dataset["test"]
+        return dataset
+    except Exception:
+        pass
+
+    test_subdir = os.path.join(dataset_path, "test")
+    if os.path.isdir(test_subdir):
+        try:
+            return load_from_disk(test_subdir)
+        except Exception:
+            pass
+
+    if release_version:
+        try:
+            return load_dataset(
+                dataset_path,
+                split="test",
+                version_tag=release_version,
+                trust_remote_code=True,
+            )
+        except (TypeError, ValueError):
+            pass
+
+    try:
+        return load_dataset(dataset_path, split="test")
+    except Exception:
+        arrow_files = sorted(
+            glob.glob(os.path.join(test_subdir, "*.arrow"))
+            or glob.glob(os.path.join(dataset_path, "*.arrow"))
+        )
+        if arrow_files:
+            return load_dataset("arrow", data_files={"test": arrow_files}, split="test")
+        raise
+
+
 def load_code_generation_dataset(
     release_version="release_v1",
     start_date=None,
@@ -138,17 +179,7 @@ def load_code_generation_dataset(
 ) -> list[CodeGenerationProblem]:
     dataset_path = dataset_path or os.environ.get("DATASET_PATH") or None
     if dataset_path:
-        try:
-            dataset = load_from_disk(dataset_path)
-            if "test" in dataset:
-                dataset = dataset["test"]
-        except Exception:
-            dataset = load_dataset(
-                dataset_path,
-                split="test",
-                version_tag=release_version,
-                trust_remote_code=True,
-            )
+        dataset = _load_local_hf_dataset(dataset_path, release_version=release_version)
     else:
         try:
             dataset = load_dataset(
@@ -183,12 +214,7 @@ def load_code_generation_dataset_not_fast(
 ) -> list[CodeGenerationProblem]:
     dataset_path = dataset_path or os.environ.get("DATASET_PATH") or None
     if dataset_path:
-        try:
-            dataset = load_from_disk(dataset_path)
-            if "test" in dataset:
-                dataset = dataset["test"]
-        except Exception:
-            dataset = load_dataset(dataset_path, split="test", trust_remote_code=True)
+        dataset = _load_local_hf_dataset(dataset_path, release_version=None)
     else:
         try:
             dataset = load_dataset("livecodebench/code_generation", split="test")

@@ -2465,6 +2465,47 @@ class TestCases(unittest.TestCase):
                     sys.modules[mod_name] = prev
                 sys.modules.pop("lcb_runner.runner.vllm_runner", None)
 
+    def test_load_local_hf_dataset_fallback_without_version_tag(self):
+        import importlib
+        import sys
+        from types import ModuleType
+
+        calls = []
+
+        def fake_load_from_disk(path):
+            calls.append(("load_from_disk", path))
+            raise ValueError("Feature type mismatch")
+
+        def fake_load_dataset(*args, **kwargs):
+            calls.append(("load_dataset", args, kwargs))
+            if "version_tag" in kwargs:
+                raise ValueError("BuilderConfig ArrowConfig doesn't have a 'version_tag' key.")
+            return [{"question_id": "mbpp_1"}]
+
+        fake_datasets = ModuleType("datasets")
+        fake_datasets.load_from_disk = fake_load_from_disk
+        fake_datasets.load_dataset = fake_load_dataset
+
+        prev_datasets = sys.modules.get("datasets")
+        prev_cg = sys.modules.get("lcb_runner.benchmarks.code_generation")
+        sys.modules["datasets"] = fake_datasets
+        sys.modules.pop("lcb_runner.benchmarks.code_generation", None)
+        try:
+            cg = importlib.import_module("lcb_runner.benchmarks.code_generation")
+            with tempfile.TemporaryDirectory() as tmpdir:
+                rows = cg._load_local_hf_dataset(tmpdir, release_version="release_v6")
+            self.assertEqual(rows, [{"question_id": "mbpp_1"}])
+            self.assertTrue(any(c[0] == "load_dataset" and "version_tag" not in c[2] for c in calls))
+        finally:
+            if prev_datasets is None:
+                sys.modules.pop("datasets", None)
+            else:
+                sys.modules["datasets"] = prev_datasets
+            if prev_cg is None:
+                sys.modules.pop("lcb_runner.benchmarks.code_generation", None)
+            else:
+                sys.modules["lcb_runner.benchmarks.code_generation"] = prev_cg
+
 
 if __name__ == "__main__":
     unittest.main()
